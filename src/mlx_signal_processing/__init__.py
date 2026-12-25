@@ -6,6 +6,7 @@ or MLX arrays; outputs are MLX arrays in unified memory, so ``np.array(result)``
 is cheap and feeding an MLX model requires zero copies.
 """
 
+from . import _host, fft, windows
 from ._config import (
     Config,
     DowncastWarning,
@@ -15,7 +16,31 @@ from ._config import (
     set_config,
 )
 from ._fft import next_fast_len
+from ._host import *  # noqa: F403 - names depend on the installed scipy
 from .convolution import convolve, correlate, correlation_lags, fftconvolve, oaconvolve
+from .extras import (
+    CZT,
+    ZoomFFT,
+    convolve2d,
+    correlate2d,
+    cwt,
+    czt,
+    czt_points,
+    detrend,
+    hilbert2,
+    lombscargle,
+    medfilt,
+    medfilt2d,
+    morlet,
+    morlet2,
+    order_filter,
+    qmf,
+    ricker,
+    savgol_filter,
+    sepfir2d,
+    wiener,
+    zoom_fft,
+)
 from .filtering import filtfilt, firwin, firwin2, hilbert, lfilter, sosfilt, sosfiltfilt
 from .peaks import find_peaks, peak_prominences, peak_widths
 from .resampling import decimate, resample, resample_poly, upfirdn
@@ -25,6 +50,29 @@ from .windows import get_window
 __version__ = "0.1.1"
 
 __all__ = [
+    "CZT",
+    "ZoomFFT",
+    "convolve2d",
+    "correlate2d",
+    "cwt",
+    "czt",
+    "czt_points",
+    "detrend",
+    "fft",
+    "hilbert2",
+    "lombscargle",
+    "medfilt",
+    "medfilt2d",
+    "morlet",
+    "morlet2",
+    "order_filter",
+    "qmf",
+    "ricker",
+    "savgol_filter",
+    "sepfir2d",
+    "wiener",
+    "windows",
+    "zoom_fft",
     "Config",
     "DowncastWarning",
     "FallbackWarning",
@@ -60,3 +108,4 @@ __all__ = [
     "upfirdn",
     "welch",
 ]
+__all__ += _host.__all__

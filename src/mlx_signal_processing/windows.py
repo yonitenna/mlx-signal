@@ -12,6 +12,7 @@ import functools
 import mlx.core as mx
 import numpy as np
 from scipy.signal import get_window as _sp_get_window
+from scipy.signal import windows as _sp_windows
 
 __all__ = ["get_window"]
 
@@ -33,3 +34,20 @@ def get_window(window, Nx: int, fftbins: bool = True) -> mx.array:
     key = tuple(window) if isinstance(window, list | tuple) else window
     w = _window_np(key, int(Nx), bool(fftbins))
     return mx.array(w.astype(np.float32))
+
+
+def _window_fn(name):
+    fn = getattr(_sp_windows, name)
+
+    @functools.wraps(fn)
+    def window(*args, **kwargs) -> mx.array:
+        return mx.array(np.ascontiguousarray(fn(*args, **kwargs), dtype=np.float32))
+
+    return window
+
+
+#: every scipy.signal.windows function: float64 on the host, float32 MLX result
+for _n in _sp_windows.__all__:
+    if _n != "get_window":
+        globals()[_n] = _window_fn(_n)
+        __all__.append(_n)

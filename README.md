@@ -1,5 +1,11 @@
 # mlx-signal
 
+> **Fork of [tabulai/mlx-signal](https://github.com/tabulai/mlx-signal)** that
+> aims to cover all of `cupyx.scipy.signal` and `cupyx.scipy.fft` on Apple
+> GPUs. The original covers 27 of CuPy's 154 signal functions. See
+> [What this fork adds](#what-this-fork-adds). It is not published on PyPI:
+> install it from a checkout.
+
 **GPU-accelerated signal processing for Apple Silicon, with familiar
 `scipy.signal` APIs.**
 
@@ -163,6 +169,32 @@ zero-copy framing and compiled MLX operations.
 | peaks | `find_peaks` `peak_prominences` `peak_widths` | SciPy parity; prominence search on the GPU for float32 data, with index bookkeeping on the host |
 | utilities | `get_window` `next_fast_len` | cached windows and power-of-two fast lengths |
 
+### What this fork adds
+
+Every public name in `cupyx.scipy.signal` now exists, plus `cupyx.scipy.fft`
+as `mlx_signal_processing.fft` (except `get_fft_plan`, which is CUDA-specific).
+
+| runs on | functions |
+|---|---|
+| GPU | `convolve2d` `correlate2d` `sepfir2d` `detrend` `medfilt` `medfilt2d` `order_filter` `savgol_filter` `wiener` `hilbert2` `czt` `zoom_fft` `CZT` `ZoomFFT` `lombscargle` `cwt` |
+| GPU, in `fft` | `fft` `rfft` `hfft`, their inverses, 2-D and n-D forms; `dct` `dst` types 1-4 with inverses and n-D forms |
+| CPU, float64 NumPy result | filter design and conversion (`butter`, `iirfilter`, `zpk2sos`, ...), frequency responses, LTI systems, `savgol_coeffs`, `lfilter_zi`, `residue`, ... |
+| CPU, MLX result | waveforms (`chirp`, `square`, ...), all `windows`, wavelets |
+| CPU only for now, with a `FallbackWarning` | `deconvolve`, `cspline*`, `qspline*`, `spline_filter`, `symiirorder1/2`, `fft.fht`, `fft.ifht` |
+
+Design functions stay in float64 on purpose: float32 coefficients can make a
+stable filter unstable, and the arrays are tiny.
+
+`order_filter` with gaps in a 1-D domain, and `dct`/`dst` with complex input and
+an explicit `orthogonalize`, differ from SciPy 1.18, which gets both wrong.
+
+`tests/fuzz_scipy.py` compares every GPU function with SciPy on random shapes,
+axes, dtypes and options, and prints a reproducer for each disagreement:
+
+```bash
+python tests/fuzz_scipy.py --seconds 120
+```
+
 ### IIR filtering
 
 `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, and the default IIR path in
@@ -247,11 +279,10 @@ filter or padding cases. Size-based routing is silent.
   signals shorter than the required extension (roughly the tap count divided
   by `up`, adjusted for downsampling phase), and for non-finite taps with
   exceptional NaN/Inf edge semantics.
-- Streaming APIs, `ShortTimeFFT`, and CWT are not yet implemented.
+- Streaming APIs and `ShortTimeFFT` are not yet implemented.
 
 ## Roadmap
 
-- CWT (removed from SciPy in 1.15)
 - Modern `ShortTimeFFT` class
 - float16 mode
 - Real-time streaming API

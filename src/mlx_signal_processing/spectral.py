@@ -24,6 +24,7 @@ from . import _stft_metal
 from ._array import input_size, result_to_mlx, signal_np, to_mlx, to_numpy
 from ._arraytools import const_ext, even_ext, odd_ext, zero_ext
 from ._config import capability_fallback, use_mlx
+from .fft import _hermitian
 from .windows import _window_np
 
 __all__ = ["coherence", "csd", "istft", "periodogram", "spectrogram", "stft", "welch"]
@@ -923,6 +924,12 @@ def istft(
         scale = float(np.sqrt(fs * (win_np**2).sum()))
     else:
         raise ValueError(f"Parameter {scaling=} not in ['spectrum', 'psd']!")
+
+    if input_onesided:
+        # numpy ignores the imaginary DC and Nyquist parts of an arbitrary
+        # (e.g. masked or modified) spectrum; Metal inverse transforms do not
+        zxx = _hermitian(zxx, nfft, -1)
+        nf = zxx.shape[-1]
 
     outputlength = nperseg + (nseg - 1) * nstep
     divided = False
