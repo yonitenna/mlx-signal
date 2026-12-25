@@ -8,10 +8,11 @@ form (:func:`sosfilt`/:func:`sosfiltfilt`) and transfer-function form
 coefficients). The sequential kernels reproduce scipy's float32 recurrence
 bit-for-bit for normal-range data (Apple GPUs flush float32 denormals to
 zero; scipy's CPU keeps them); the block-parallel scan matches to ~1e-6 for
-typical wideband filters and ~1e-5 worst-case near its dispatch gate. The
-SOS form remains the better-conditioned choice for high orders, as scipy
-itself recommends; complex coefficients and orders past the register cap
-fall back to scipy with a :class:`~mlx_signal_processing.FallbackWarning`.
+typical wideband filters and ~1e-5 worst-case near its dispatch gate.
+
+Filters the float32 recurrence gets wrong (narrow bands, high-order ``(b, a)``
+designs), complex coefficients, and orders past the register cap are applied as
+a convolution with their float64 impulse response instead (see ``_iir_fir``).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import mlx.core as mx
 import numpy as np
 
 from . import _fft_core as _sfft
+from . import _iir_fir
 from ._array import (
     _downcast_notice,
     check_strict,
@@ -207,8 +209,8 @@ def _validate_ba_np(b, a):
 
     Mirrors :func:`_validate_sos_np`: scipy's design routines return float64,
     which canonicalizes quietly as design metadata; explicit complex128 warns
-    under the downcast policy; a filter whose stability or numerator does not
-    survive 32-bit quantization fails identically on every route.
+    under the downcast policy. Filters that do not survive the rounding are
+    recognized by ``_iir_fir`` and run from the original coefficients.
     """
     check_strict(b)
     check_strict(a)
@@ -231,28 +233,82 @@ def _validate_ba_np(b, a):
         a_np = np.ascontiguousarray(a_raw, dtype=dtype)
     if not (np.all(np.isfinite(b_np)) and np.all(np.isfinite(a_np))):
         raise ValueError("filter coefficients must be finite after 32-bit quantization")
-    if a_np[0] == 0:
+    if a_raw[0] == 0:
         raise ValueError("a[0] must be nonzero")
-    dtype_name = np.dtype(dtype).name
-    if np.any(b_raw != 0) and np.all(b_np == 0):
-        raise ValueError(
-            f"numerator vanished after {dtype_name} quantization; "
-            "use a better-conditioned scaling"
-        )
-
-    if a_np.shape[0] > 1:
-        raw_a = np.asarray(a_raw, dtype=np.complex128)
-        raw_poles = np.roots(raw_a / raw_a[0])
-        poles = np.roots(np.asarray(a_np, dtype=np.complex128) / complex(a_np[0]))
-        raw_radius = float(np.max(np.abs(raw_poles))) if raw_poles.size else 0.0
-        radius = float(np.max(np.abs(poles))) if poles.size else 0.0
-        if raw_radius < 1.0 and (not np.isfinite(radius) or radius >= 1.0):
-            raise ValueError(
-                f"denominator is unstable after {dtype_name} quantization "
-                f"(maximum pole magnitude {radius:.9g} >= 1); use the SOS form "
-                "or a better-conditioned design"
-            )
     return b_np, a_np
+
+
+def _raw(c):
+    return np.atleast_1d(np.asarray(to_numpy(c)))
+
+
+def _state_to_mlx(zi):
+    """``zi`` in 32 bits. Quiet: this library itself returns float64 states."""
+    if isinstance(zi, np.ndarray) and zi.dtype in (np.float64, np.complex128):
+        zi = zi.astype(np.complex64 if zi.dtype.kind == "c" else np.float32)
+    return to_mlx(zi)
+
+
+def _host_f64(sys, x, axis, zi):
+    """Float64 scipy recursion for calls too small for the GPU."""
+    out = sys.host(to_numpy(x), None if zi is None else to_numpy(zi), axis=axis)
+    if zi is None:
+        return result_to_mlx(np.asarray(out))
+    y, zf = out
+    return result_to_mlx(np.asarray(y)), zf if sys.sensitive else result_to_mlx(np.asarray(zf))
+
+
+def _steady_pass(name, sys, x, zi):
+    """Filter the last axis starting from the steady state ``zi * x[..., :1]``."""
+    n = x.shape[-1]
+    small = not use_mlx(_iir_work(x.size, sys.ns))
+    if small or not sys.usable(n, True):
+        if not small:
+            capability_fallback(name, "a filter response longer than 4 million samples")
+        xn = to_numpy(x)
+        state = zi * xn[..., :1].astype(np.result_type(xn, np.float64))[..., None]
+        state = np.moveaxis(state.reshape(x.shape[:-1] + sys.zi_shape()), -2, 0) \
+            if sys.kind == "sos" else state.reshape(x.shape[:-1] + (sys.ns,))
+        return result_to_mlx(np.ascontiguousarray(sys.host(xn, state)[0]))
+    return _iir_fir.apply_steady(sys, x.reshape(-1, n), zi).reshape(x.shape)
+
+
+def _gust(name, filt, sys, x, axis, irlen):
+    """Gustafsson's method: ``filt`` is the zero-state filter along the last axis.
+
+    scipy solves for the end states over the whole signal unless ``irlen`` is
+    given; here the filter's own memory bounds it. None if that is too large.
+    """
+    x = mx.moveaxis(x, axis, -1)
+    n, ns = x.shape[-1], sys.ns
+    if ns == 0:
+        gain = float(sys.coeffs[0][0] / sys.coeffs[1][0]) ** 2
+        return mx.moveaxis(x * gain, -1, axis)
+    m = irlen if irlen is not None and n > 2 * irlen else n
+    m = int(min(m, sys.memory)) if n > 2 * sys.memory else m
+    if m * ns * ns > 1 << 24:
+        return None
+    zi = np.eye(ns)
+    obs = sys.host(np.zeros((ns, m)), zi=zi)[0].T
+    s = sys.host(obs[::-1], axis=0)
+    sr, obsr = s[::-1], obs[::-1]
+    if m == n:
+        M, W = np.hstack((sr - obs, obsr - s)), np.hstack((sr, obsr))
+    else:
+        zero = np.zeros((m, ns))
+        M = np.block([[sr - obs, zero], [zero, obsr - s]])
+        W = np.block([[sr, zero], [zero, obsr]])
+    y_fb = filt(filt(x)[..., ::-1])[..., ::-1]
+    diff = filt(filt(x[..., ::-1])[..., ::-1]) - y_fb
+    if m < n:
+        diff = mx.concatenate([diff[..., :m], diff[..., n - m:]], axis=-1)
+    d = np.asarray(to_numpy(diff)).reshape(-1, diff.shape[-1])
+    ic = np.linalg.lstsq(M, d.astype(np.result_type(d, np.float64)).T, rcond=None)[0]
+    fix = result_to_mlx(np.ascontiguousarray((W @ ic).T)).reshape(diff.shape)
+    if m < n:
+        gap = mx.zeros((*fix.shape[:-1], n - 2 * m), dtype=fix.dtype)
+        fix = mx.concatenate([fix[..., :m], gap, fix[..., m:]], axis=-1)
+    return mx.moveaxis(y_fb + fix, -1, axis)
 
 
 def _tf_recurrence_f32_reference(b, a, x, zi):
@@ -346,7 +402,7 @@ def _tf_scan_safe(a_bytes: bytes, order: int) -> bool:
     )
 
 
-def _lfilter_tf(b_np, a_np, x, axis, zi):
+def _lfilter_tf(b_np, a_np, x, axis, zi, sys):
     """Transfer-function ``lfilter`` (``len(a) > 1``): GPU kernels + routing.
 
     Mirrors :func:`sosfilt`'s dispatch: scipy below the size threshold or when
@@ -370,9 +426,10 @@ def _lfilter_tf(b_np, a_np, x, axis, zi):
     ax = axis % xa.ndim
     n = xa.shape[ax]
 
-    zi_a = None
+    zi_a, zi_host = None, None
     if zi is not None:
-        zi_a = to_mlx(zi)
+        zi_a = _state_to_mlx(zi)
+        zi_host = zi if isinstance(zi, np.ndarray) else None
         if zi_a.ndim != xa.ndim:
             raise ValueError(
                 "Dimensions of x and zi must match, but "
@@ -447,15 +504,36 @@ def _lfilter_tf(b_np, a_np, x, axis, zi):
             return result_to_mlx(out[0]), result_to_mlx(out[1])
         return result_to_mlx(out)
 
+    precise = (complex_coeffs or order > _lfilter_metal.MAX_ORDER or sys.sensitive
+               or (zi is not None and sys.sensitive_to_state))
     if n == 0 or not use_mlx(_iir_work(xa.size, order)):
+        if precise and n:
+            return _host_f64(sys, xa, axis, zi_a if zi_host is None else np.broadcast_to(
+                zi_host, zi_a.shape))
         return _scipy_path()
+
+    def _convolution_path():
+        x2 = mx.moveaxis(xa, ax, -1)
+        lead = x2.shape[:-1]
+        x2 = x2.reshape(-1, n)
+        if zi is None:
+            return mx.moveaxis(_iir_fir.convolve(sys, x2).reshape((*lead, n)), -1, ax)
+        if zi_host is None:
+            z = mx.moveaxis(zi_a, ax, -1).reshape(-1, order)
+        else:
+            z = np.moveaxis(np.broadcast_to(zi_host, zi_a.shape), ax, -1).reshape(-1, order)
+        y, zf = _iir_fir.apply(sys, x2, z)
+        lib = np if isinstance(zf, np.ndarray) else mx
+        return (mx.moveaxis(y.reshape((*lead, n)), -1, ax),
+                lib.moveaxis(zf.reshape((*lead, order)), -1, ax))
+
+    if precise:
+        if sys.usable(n, zi is not None):
+            return _convolution_path()
+        capability_fallback("lfilter", "a filter response longer than 4 million samples")
+        return _host_f64(sys, xa, axis, zi_a)
     if not kernel_ok:
-        reason = ("complex filter coefficients" if complex_coeffs
-                  else f"order {order} exceeds the kernel cap of "
-                       f"{_lfilter_metal.MAX_ORDER}"
-                  if order > _lfilter_metal.MAX_ORDER
-                  else "no Metal GPU")
-        capability_fallback("lfilter", reason)
+        capability_fallback("lfilter", "no Metal GPU")
         return _scipy_path()
 
     # pre-normalize in f32: bit-identical to scipy's in-loop f32 b[k] / a[0]
@@ -482,7 +560,9 @@ def _lfilter_tf(b_np, a_np, x, axis, zi):
         and not use_scan
         and batch < _SOSFILT_MIN_ROWS
     ):
-        # short signal, few channels: scipy's single fast core wins
+        # too few channels to fill the GPU with one recursion each
+        if sys.usable(n, zi is not None):
+            return _convolution_path()
         return _scipy_path()
 
     ba_flat = mx.array(ba.reshape(-1))
@@ -539,8 +619,10 @@ def lfilter(b, a, x, axis=-1, zi=None):
     the GPU through order-N direct-form-II-transposed Metal kernels (sequential
     and block-parallel scan, like :func:`sosfilt`) that reproduce scipy's
     float32 recurrence bit-for-bit, with the full ``zi``/``zf`` contract.
-    Complex IIR coefficients and IIR orders above 16 fall back to scipy with a
-    FallbackWarning.
+    Filters that recurrence gets wrong, complex coefficients and orders above 16
+    are convolved with their float64 impulse response instead. For the filters
+    float32 gets wrong, ``zf`` is a float64 NumPy array: pass it back unchanged
+    as ``zi`` to continue the signal without losing accuracy.
     """
     taps = _as_fir_taps(b, a)
     if taps is not None:
@@ -604,17 +686,17 @@ def lfilter(b, a, x, axis=-1, zi=None):
         return y, zf
 
     b_np, a_np = _validate_ba_np(b, a)
-    return _lfilter_tf(b_np, a_np, x, axis, zi)
+    return _lfilter_tf(b_np, a_np, x, axis, zi, _iir_fir.get("ba", _raw(b), _raw(a)))
 
 
-def _filtfilt_tf(b_np, a_np, x, axis, padtype, padlen, method, irlen):
+def _filtfilt_tf(b, a, b_np, a_np, x, axis, padtype, padlen, method, irlen):
     """Transfer-function ``filtfilt``: scipy's pad method through our lfilter.
 
     The same construction :func:`sosfiltfilt` uses — edge extension,
     ``lfilter_zi`` steady-state initialization scaled by the edge samples, a
     forward and a reverse pass, trim — with both passes routed through
     :func:`lfilter`, so the TF Metal kernels (or the scipy routing) apply to
-    each. ``method="gust"`` and complex coefficients go to scipy wholesale.
+    each.
     """
     order = max(b_np.shape[0], a_np.shape[0]) - 1
     complex_coeffs = np.iscomplexobj(b_np)
@@ -625,21 +707,25 @@ def _filtfilt_tf(b_np, a_np, x, axis, padtype, padlen, method, irlen):
         raise ValueError(
             f"axis {axis} is out of range for an input with {xa.ndim} dimension(s)"
         )
-    # real coefficients always use the shared pad construction below (the two
-    # inner lfilter calls honor size dispatch) so complex signals run the same
-    # two-plane recurrence on every route — a wholesale sps.filtfilt call for
-    # small inputs would switch to scipy's native complex64 recurrence and
-    # make the silent size boundary visible, exactly like sosfiltfilt's fix
-    if method == "gust" or complex_coeffs:
+    sys = _iir_fir.get("ba", _raw(b), _raw(a))
+    precise = complex_coeffs or order > 16 or sys.sensitive
+    if method == "gust":
+        def filt(v):
+            return lfilter(b, a, v)
+
+        out = None
         if use_mlx(_iir_work(xa.size, max(1, order))):
-            reason = ("method='gust'" if method == "gust"
-                      else "complex filter coefficients")
-            capability_fallback("filtfilt", reason)
+            if not complex_coeffs:
+                out = _gust("filtfilt", filt, sys, xa, axis, irlen)
+            if out is None:
+                capability_fallback("filtfilt", "method='gust' for this filter")
+        if out is not None:
+            return out
         import scipy.signal as sps
 
         return result_to_mlx(
-            sps.filtfilt(b_np, a_np, to_numpy(xa), axis=axis, padtype=padtype,
-                         padlen=padlen, method=method, irlen=irlen)
+            sps.filtfilt(*sys.coeffs, np.asarray(to_numpy(xa), np.result_type(
+                to_numpy(xa), np.float64)), axis=axis, method=method, irlen=irlen)
         )
 
     if padtype not in ("even", "odd", "constant", None):
@@ -679,23 +765,28 @@ def _filtfilt_tf(b_np, a_np, x, axis, padtype, padlen, method, irlen):
 
     from scipy.signal import lfilter_zi as _lfilter_zi
 
-    # scipy's f32 construction on the exact coefficients every route executes,
-    # like sosfiltfilt: the direct scipy recurrence and the Metal kernels both
-    # consume these state values
-    # lfilter_zi can return a negative-stride singleton that NumPy still flags
-    # as C-contiguous.  Force a copy because mx.array rejects negative-stride
-    # DLPack exports.
-    zi_np = np.array(
-        _lfilter_zi(b_np, a_np), dtype=np.float32, order="C", copy=True
-    )  # (order,)
-    zi_shape = [1] * ext.ndim
-    zi_shape[-1] = order
-    zi_r = mx.array(zi_np).reshape(zi_shape)
+    if precise:
+        zi64 = _lfilter_zi(*sys.coeffs)
+        y = _steady_pass("filtfilt", sys, ext, zi64)
+        y = _steady_pass("filtfilt", sys, y[..., ::-1], zi64)
+    else:
+        # scipy's f32 construction on the exact coefficients every route executes,
+        # like sosfiltfilt: the direct scipy recurrence and the Metal kernels both
+        # consume these state values
+        # lfilter_zi can return a negative-stride singleton that NumPy still flags
+        # as C-contiguous.  Force a copy because mx.array rejects negative-stride
+        # DLPack exports.
+        zi_np = np.array(
+            _lfilter_zi(b_np, a_np), dtype=np.float32, order="C", copy=True
+        )  # (order,)
+        zi_shape = [1] * ext.ndim
+        zi_shape[-1] = order
+        zi_r = mx.array(zi_np).reshape(zi_shape)
 
-    x_0 = ext[..., :1]
-    y, _ = lfilter(b_np, a_np, ext, axis=-1, zi=zi_r * x_0)
-    y_0 = y[..., -1:]
-    y, _ = lfilter(b_np, a_np, y[..., ::-1], axis=-1, zi=zi_r * y_0)
+        x_0 = ext[..., :1]
+        y, _ = lfilter(b, a, ext, axis=-1, zi=zi_r * x_0)
+        y_0 = y[..., -1:]
+        y, _ = lfilter(b, a, y[..., ::-1], axis=-1, zi=zi_r * y_0)
     y = y[..., ::-1]
     if edge > 0:
         y = y[..., edge:-edge]
@@ -712,8 +803,7 @@ def filtfilt(b, a, x, axis=-1, padtype="odd", padlen=None, method="pad", irlen=N
     initialization (implemented as an (ntaps-1)-sample constant prefix, which
     is algebraically identical to ``lfilter_zi`` for FIR filters). The IIR
     case (``len(a) > 1``) runs both passes through :func:`lfilter`'s TF Metal
-    kernels with scipy's exact pad construction. ``method="gust"`` and complex
-    coefficients fall back to scipy.
+    kernels with scipy's exact pad construction.
     """
     if method not in ("pad", "gust"):
         raise ValueError("method must be 'pad' or 'gust'.")
@@ -721,12 +811,18 @@ def filtfilt(b, a, x, axis=-1, padtype="odd", padlen=None, method="pad", irlen=N
     taps = _as_fir_taps(b, a)
     if taps is None:
         b_np, a_np = _validate_ba_np(b, a)
-        return _filtfilt_tf(b_np, a_np, x, axis, padtype, padlen, method, irlen)
+        return _filtfilt_tf(b, a, b_np, a_np, x, axis, padtype, padlen, method, irlen)
 
     work = input_size(x) * max(1, taps.size)
+    if method == "gust" and use_mlx(work):
+        xa = to_mlx(x)
+        if not np.iscomplexobj(_raw(b)):
+            out = _gust("filtfilt", lambda v: _fir_causal(taps, v),
+                        _iir_fir.get("ba", _raw(b), _raw(a)), xa, axis, irlen)
+            if out is not None:
+                return out
+        capability_fallback("filtfilt", "method='gust' for this filter")
     if method == "gust" or not use_mlx(work):
-        if use_mlx(work):
-            capability_fallback("filtfilt", "method='gust'")
         import scipy.signal as sps
 
         return result_to_mlx(
@@ -839,35 +935,6 @@ def _validate_sos_np(sos, *, apply_dtype_policy: bool = True) -> np.ndarray:
     if not np.all(np.isfinite(sos)):
         raise ValueError("sos coefficients must be finite after 32-bit quantization")
 
-    vanished = np.all(sos[:, :3] == 0, axis=1) & np.any(sos_raw[:, :3] != 0, axis=1)
-    if np.any(vanished):
-        section = int(np.flatnonzero(vanished)[0])
-        raise ValueError(
-            f"sos section {section} numerator vanished after {np.dtype(dtype).name} "
-            "quantization; use a better-conditioned section scaling"
-        )
-
-    # A stable host-side design can cross the unit circle when its denominator
-    # is rounded to f32/c64. Running that changed filter produces explosive,
-    # route-sensitive nonsense (and a pole at exactly one makes sosfilt_zi
-    # singular), so fail before either backend executes it. Deliberately
-    # unstable/integrating SOS remain valid for causal sosfilt; reject only a
-    # stability loss introduced by quantization. Apply the same check to
-    # complex-typed copies so dtype alone cannot bypass validation.
-    dtype_name = np.dtype(dtype).name
-    for section, (raw, quantized) in enumerate(zip(sos_raw, sos, strict=True)):
-        raw_poles = np.roots(np.asarray([1.0, raw[4], raw[5]], dtype=np.complex128))
-        poles = np.roots(
-            np.asarray([1.0, quantized[4], quantized[5]], dtype=np.complex128)
-        )
-        raw_radius = float(np.max(np.abs(raw_poles)))
-        radius = float(np.max(np.abs(poles)))
-        if raw_radius < 1.0 and (not np.isfinite(radius) or radius >= 1.0):
-            raise ValueError(
-                f"sos section {section} is unstable after {dtype_name} quantization "
-                f"(maximum pole magnitude {radius:.9g} >= 1); use a "
-                "better-conditioned design or a higher cutoff"
-            )
     return sos
 
 
@@ -896,7 +963,7 @@ def _zi_expected_shape(n_sections, x_shape, axis):
     return (n_sections, *shape)
 
 
-def sosfilt(sos, x, axis=-1, zi=None):
+def sosfilt(sos, x, axis=-1, zi=None, *, _policy=True):
     """Filter data along one dimension using cascaded second-order sections.
 
     scipy-compatible (direct form II transposed, identical ``zi``/``zf``
@@ -907,14 +974,14 @@ def sosfilt(sos, x, axis=-1, zi=None):
     channels and beats scipy from a single channel up (7x at 1ch, 100x at
     256ch on M4 Max). Short signals use a per-channel-sequential kernel when
     there are enough channels, else scipy. Coefficients are applied in
-    float32 (like every array in this library) — well within tolerance for
-    SOS cascades of reasonable Q, which is exactly what the SOS factorization
-    is for.
+    float32 where that is accurate; narrow filters, complex coefficients and
+    more than 16 sections use the float64 impulse response (see :func:`lfilter`).
     """
     from . import _sosfilt_metal
 
-    sos_np = _validate_sos_np(sos)
+    sos_np = _validate_sos_np(sos, apply_dtype_policy=_policy)
     n_sections = sos_np.shape[0]
+    sys = _iir_fir.get("sos", np.atleast_2d(to_numpy(sos)))
     xa = to_mlx(x)
     if xa.ndim < 1 or xa.shape[axis] == 0:
         raise ValueError("x must be at least 1-D with samples along axis")
@@ -922,7 +989,7 @@ def sosfilt(sos, x, axis=-1, zi=None):
     batch = xa.size // n
 
     if zi is not None:
-        zi_a = to_mlx(zi)
+        zi_a = _state_to_mlx(zi)
         expected = _zi_expected_shape(n_sections, xa.shape, axis % xa.ndim)
         if tuple(zi_a.shape) != expected:
             raise ValueError(
@@ -984,14 +1051,36 @@ def sosfilt(sos, x, axis=-1, zi=None):
             return result_to_mlx(out[0]), result_to_mlx(out[1])
         return result_to_mlx(out)
 
+    precise = (complex_sos or n_sections > _sosfilt_metal.MAX_SECTIONS or sys.sensitive
+               or (zi is not None and sys.sensitive_to_state))
+    zi_host = zi if isinstance(zi, np.ndarray) else None
     if not use_mlx(_iir_work(xa.size, n_sections)):
+        if precise:
+            return _host_f64(sys, xa, axis,
+                             None if zi is None else zi_a if zi_host is None else zi_host)
         return _scipy_path()
+
+    def _convolution_path():
+        ax = axis % xa.ndim
+        x2 = mx.moveaxis(xa, ax, -1)
+        lead = x2.shape[:-1]
+        x2 = x2.reshape(-1, n)
+        if zi is None:
+            return mx.moveaxis(_iir_fir.convolve(sys, x2).reshape((*lead, n)), -1, ax)
+        z, lib = (zi_a, mx) if zi_host is None else (zi_host, np)
+        z = lib.moveaxis(lib.moveaxis(z, ax + 1, -1), 0, -2).reshape(-1, 2 * n_sections)
+        y, zf = _iir_fir.apply(sys, x2, z)
+        lib = np if isinstance(zf, np.ndarray) else mx
+        zf = lib.moveaxis(zf.reshape((*lead, n_sections, 2)), -2, 0)
+        return mx.moveaxis(y.reshape((*lead, n)), -1, ax), lib.moveaxis(zf, -1, ax + 1)
+
+    if precise:
+        if sys.usable(n, zi is not None):
+            return _convolution_path()
+        capability_fallback("sosfilt", "a filter response longer than 4 million samples")
+        return _host_f64(sys, xa, axis, zi_a if zi is not None else None)
     if not kernel_ok:
-        reason = ("complex sos coefficients" if complex_sos
-                  else f"more than {_sosfilt_metal.MAX_SECTIONS} sections"
-                  if n_sections > _sosfilt_metal.MAX_SECTIONS
-                  else "no Metal GPU")
-        capability_fallback("sosfilt", reason)
+        capability_fallback("sosfilt", "no Metal GPU")
         return _scipy_path()
     # The safety-cache and transition-power helpers use a canonical f64 byte
     # key, but the represented coefficients have already been rounded to f32.
@@ -1014,7 +1103,9 @@ def sosfilt(sos, x, axis=-1, zi=None):
         and not use_scan
         and batch < _SOSFILT_MIN_ROWS
     ):
-        # short signal, few channels: scipy's single fast core wins
+        # too few channels to fill the GPU with one recursion each
+        if sys.usable(n, zi is not None):
+            return _convolution_path()
         return _scipy_path()
 
     sos_flat = mx.array(np.ascontiguousarray(sos_np, dtype=np.float32).reshape(-1))
@@ -1070,7 +1161,7 @@ def sosfilt(sos, x, axis=-1, zi=None):
     return y, zf
 
 
-def sosfiltfilt(sos, x, axis=-1, padtype="odd", padlen=None):
+def sosfiltfilt(sos, x, axis=-1, padtype="odd", padlen=None, *, _policy=True):
     """Zero-phase forward-backward IIR filtering with second-order sections.
 
     scipy-compatible port: odd/even/constant edge extension, ``sosfilt_zi``
@@ -1078,22 +1169,11 @@ def sosfiltfilt(sos, x, axis=-1, padtype="odd", padlen=None):
     reverse passes, trim. Both passes run through :func:`sosfilt`, so the GPU
     kernel (or the scipy routing) applies to each.
     """
-    sos_np = _validate_sos_np(sos)
+    sos_np = _validate_sos_np(sos, apply_dtype_policy=_policy)
+    raw = np.atleast_2d(to_numpy(sos))
+    sys = _iir_fir.get("sos", raw)
     n_sections = sos_np.shape[0]
     xa = to_mlx(x)
-
-    if np.iscomplexobj(sos_np):
-        # Complex coefficients have no Metal kernel. A deliberately selected
-        # scipy route (or an auto-sized tiny call) is not a capability fallback
-        # and should stay silent; auto-large warns and pinned MLX raises.
-        if use_mlx(_iir_work(xa.size, n_sections)):
-            capability_fallback("sosfiltfilt", "complex sos coefficients")
-        import scipy.signal as sps
-
-        return result_to_mlx(
-            sps.sosfiltfilt(sos_np, to_numpy(xa), axis=axis, padtype=padtype,
-                            padlen=padlen)
-        )
 
     # Real SOS always use this shared wrapper, including dispatch="scipy".
     # The two inner sosfilt calls still honor dispatch, while padding and the
@@ -1105,7 +1185,7 @@ def sosfiltfilt(sos, x, axis=-1, padtype="odd", padlen=None):
         )
 
     ntaps = 2 * n_sections + 1
-    ntaps -= min(int((sos_np[:, 2] == 0).sum()), int((sos_np[:, 5] == 0).sum()))
+    ntaps -= min(int((raw[:, 2] == 0).sum()), int((raw[:, 5] == 0).sum()))
     if padtype is None:
         edge = 0
     elif padlen is None:
@@ -1133,20 +1213,24 @@ def sosfiltfilt(sos, x, axis=-1, padtype="odd", padlen=None):
 
     from scipy.signal import sosfilt_zi as _sosfilt_zi
 
+    if np.iscomplexobj(sos_np) or n_sections > 16 or sys.sensitive:
+        zi64 = _sosfilt_zi(sys.coeffs[0]).reshape(-1)
+        y = _steady_pass("sosfiltfilt", sys, ext, zi64)
+        y = _steady_pass("sosfiltfilt", sys, y[..., ::-1], zi64)
+    else:
+        # Use scipy's f32 construction directly. Promoting rounded coefficients
+        # back to f64 before solving changes zi by an ulp; near-unit poles amplify
+        # that into route-dependent transients. Both the direct scipy recurrence
+        # and Metal kernels consume these exact f32 state values.
+        zi_np = np.asarray(_sosfilt_zi(sos_np), dtype=np.float32)  # (S, 2)
+        zi_shape = [1] * ext.ndim
+        zi_shape[-1] = 2
+        zi = mx.array(zi_np).reshape([n_sections] + zi_shape)
 
-    # Use scipy's f32 construction directly. Promoting rounded coefficients
-    # back to f64 before solving changes zi by an ulp; near-unit poles amplify
-    # that into route-dependent transients. Both the direct scipy recurrence
-    # and Metal kernels consume these exact f32 state values.
-    zi_np = np.asarray(_sosfilt_zi(sos_np), dtype=np.float32)  # (S, 2)
-    zi_shape = [1] * ext.ndim
-    zi_shape[-1] = 2
-    zi = mx.array(zi_np).reshape([n_sections] + zi_shape)
-
-    x_0 = ext[..., :1]
-    y, _ = sosfilt(sos_np, ext, axis=-1, zi=zi * x_0)
-    y_0 = y[..., -1:]
-    y, _ = sosfilt(sos_np, y[..., ::-1], axis=-1, zi=zi * y_0)
+        x_0 = ext[..., :1]
+        y, _ = sosfilt(sos, ext, axis=-1, zi=zi * x_0, _policy=False)
+        y_0 = y[..., -1:]
+        y, _ = sosfilt(sos, y[..., ::-1], axis=-1, zi=zi * y_0, _policy=False)
     y = y[..., ::-1]
     if edge > 0:
         y = y[..., edge:-edge]

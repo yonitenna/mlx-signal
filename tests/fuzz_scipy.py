@@ -213,6 +213,57 @@ def _iir(d, out):
 
 
 @case
+def iir_hard(d):
+    """Filters a float32 recursion gets wrong or cannot run at all."""
+    kind = d.pick("narrow", "narrow", "complex", "high order")
+    out = d.pick("ba", "sos")
+    if kind == "high order":
+        poles = 0.7 * d.r.uniform(0, 1, 10) * np.exp(1j * d.r.uniform(0.1, 3, 10))
+        zeros = np.exp(1j * d.r.uniform(0.1, 3, 10))
+        zpk = [np.r_[v, v.conj()] for v in (zeros, poles)]
+        c = [sps.zpk2sos(*zpk, 0.1)] if out == "sos" else list(sps.zpk2tf(*zpk, 0.1))
+        if out == "sos":
+            c = [np.tile(c[0], (2, 1))]
+    else:
+        wn = 10 ** d.r.uniform(-3.5, -0.8)
+        btype = d.pick("low", "high", "bandpass")
+        low_order = out == "ba" and (wn < 0.01 or btype == "bandpass")
+        c = sps.butter(d.int(1, 2 if low_order else 4),
+                       [wn, wn * d.r.uniform(1.3, 4)] if btype == "bandpass" else wn,
+                       btype, output=out)
+        c = [c] if out == "sos" else list(c)
+        if kind == "complex":
+            c[0] = c[0].astype(complex)
+            if out == "sos":
+                c[0][0, :3] *= np.exp(0.7j)
+            else:  # shift the band: poles become complex, unpaired
+                turn = np.exp(1j * d.r.uniform(-2, 2) * np.arange(len(c[0])))
+                c = [v * turn for v in c]
+    edge = 3 * max(len(c[0]), len(c[-1])) if out == "ba" else 6 * len(c[0]) + 3
+    x, ax = d.signal(edge + 2)
+    if d.int(0, 3) == 0:
+        x, ax = d.arr([d.int(1, 3), d.int(10000, 40000)]), -1
+    if d.int(0, 2) == 0:
+        return "filtfilt" if out == "ba" else "sosfiltfilt", (*c, x), dict(axis=ax)
+    kw = dict(axis=ax)
+    if d.int(0, 1):
+        s = list(x.shape)
+        s[ax] = 2 if out == "sos" else max(map(len, c)) - 1
+        if s[ax] > 4 and kind != "high order":
+            return "lfilter", (*c, x), kw  # float64 itself loses such states
+        kw["zi"] = d.arr([len(c[0]), *s] if out == "sos" else s)
+    return "lfilter" if out == "ba" else "sosfilt", (*c, x), kw
+
+
+@case
+def gust(d):
+    x, ax = d.signal(60)
+    b, a = _iir(d, "ba") if d.int(0, 3) else (d.arr(d.int(1, 5), False), np.float32([1.0]))
+    return "filtfilt", (np.asarray(b), np.asarray(a), x), dict(
+        axis=ax, method="gust", irlen=d.pick(None, None, 200) if len(a) > 1 else None)
+
+
+@case
 def lfilter(d):
     x, ax = d.signal()
     if d.int(0, 1):
@@ -519,6 +570,10 @@ TOL = {"spectrogram": 3e-4, "coherence": 2e-3, "filtfilt": 1e-3, "sosfiltfilt": 
        "dlsim": 1e-3, "symiirorder1": 1e-3, "symiirorder2": 1e-3, "fft.ifht": 1e-3}
 
 
+#: calls the pinned GPU path declined, by function
+REFUSED = {}
+
+
 def _flat(out):
     if isinstance(out, tuple | list) and len(out):
         return [z for o in out for z in _flat(o)]
@@ -595,8 +650,9 @@ def run_one(name, seed):
     ref, err = _call(_correct(fname, theirs), up, kw64)
     try:
         got, gerr = _call(ours, args, kw)
-    except NotImplementedError:
-        return None  # documented: pinned MLX path refuses instead of falling back
+    except NotImplementedError:  # documented: pinned MLX path refuses, no fallback
+        REFUSED[fname] = REFUSED.get(fname, 0) + 1
+        return None
     if err is not None or gerr is not None:
         if (err is None) != (gerr is None):
             return f"{head}\n    scipy: {err!r}\n    ours:  {gerr!r}"
@@ -621,7 +677,11 @@ def run_one(name, seed):
         size = [np.abs(a).max() for a in args
                 if isinstance(a, np.ndarray) and a.size and a.dtype.kind in "fc"]
         floor = max(1.0, *size) if fname != "lombscargle" else 1.0
+        if "convolve" in fname or "correlate" in fname:  # FFT noise: |x| * |h|
+            floor = max(floor, np.prod([np.linalg.norm(a) for a in args[:2]]))
         scale = max(np.abs(r[fin]).max(), 1e-2 * floor)
+        if i and fname in ("lfilter", "sosfilt"):  # the state is a sum of terms like y
+            scale = max(scale, np.abs(ref[0]).max(initial=0))
         e = np.abs(r[fin] - g[fin]).max() / scale
         if e > TOL.get(fname, 1e-4):
             return f"{head}\n    output {i}: error {e:.2e} of peak {scale:.2e}"
@@ -661,6 +721,8 @@ def main():
         total += n
         bad += len(fails)
     print(f"{'Metal GPU' if gpu else 'MLX CPU'}: {total} cases, {bad} disagree")
+    if REFUSED:
+        print("no GPU path (NotImplementedError):", REFUSED)
     return bool(bad)
 
 

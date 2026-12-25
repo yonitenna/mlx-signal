@@ -201,7 +201,7 @@ def qspline2d(signal, lamb=0.0, precision=-1.0):
 
 def spline_filter(Iin, lmbda=5.0):
     """Smoothing cubic spline filter of an image."""
-    third = np.asarray([1.0, 4.0, 1.0]) / 6
+    third = np.array([1 / 6, 4 / 6, 1 / 6], np.float32)
     return sepfir2d(cspline2d(Iin, lmbda), third, third)
 
 

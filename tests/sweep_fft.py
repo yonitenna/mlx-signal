@@ -16,10 +16,12 @@ import scipy.fft
 from mlx_signal_processing import _fft_core
 
 
-def check(rng, n, shape, axis):
+def check(rng, n, shape, axis, crop):
+    if crop:
+        shape = tuple(v + crop if v == n else v for v in shape)
     x = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex64)
     half = scipy.fft.rfft(x.real, axis=axis)
-    inputs = {"fft": (x,), "ifft": (x,), "rfft": (x.real,), "irfft": (half, n)}
+    inputs = {"fft": (x, n), "ifft": (x, n), "rfft": (x.real, n), "irfft": (half, n)}
     bad = 0
     for name, (a, *args) in inputs.items():
         ref = getattr(scipy.fft, name)(a, *args, axis=axis)
@@ -42,8 +44,8 @@ def main():
     lengths += [int(2**e) for e in rng.uniform(12, 19.5, a.long)]
     for n in lengths:
         for shape, axis in (((n, 3), 0), ((2, n), -1)):
-            bad += check(rng, n, shape, axis)
-            count += 4
+            bad += check(rng, n, shape, axis, 0) + check(rng, n, shape, axis, 7)
+            count += 8
     print(f"{count} transforms, {bad} wrong")
     return bad > 0
 

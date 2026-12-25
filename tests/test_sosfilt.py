@@ -40,6 +40,11 @@ else:
 _freqz_sos = getattr(sps, "freqz_sos", None) or sps.sosfreqz
 
 
+def _ref64(fn, sos, x, zi=None):
+    kw = {} if zi is None else dict(zi=zi)
+    return fn(sos, np.asarray(x, np.result_type(x, np.float64)), **kw)
+
+
 def _f32_ref(sos, x, axis=-1, zi=None):
     return sps.sosfilt(sos.astype(np.float32), x.astype(np.float32), axis=axis, zi=zi)
 
@@ -135,18 +140,13 @@ def test_sosfilt_validation(rng):
         msig.sosfilt(FILTERS[0], np.zeros((3, 50), np.float32), zi=np.zeros((2, 2)))
 
 
-def test_sosfilt_many_sections_falls_back(rng):
-    stable = sps.butter(2, 0.3, output="sos")
-    sos = np.tile(stable, (20, 1))  # 20 sections > kernel cap
+def test_sosfilt_many_sections(rng):
+    sos = np.tile(sps.butter(2, 0.3, output="sos"), (20, 1))  # above the kernel cap
     x = rng.standard_normal((10, 5000)).astype(np.float32)
-    with msig.config_context(dispatch="auto", gpu_min_size=1, warn_on_fallback=True):
-        with pytest.warns(msig.FallbackWarning):
-            out = msig.sosfilt(sos, x)
-    np.testing.assert_allclose(np.array(out), _f32_ref(sos, x), rtol=1e-4,
-                               atol=1e-4 * np.abs(np.array(out)).max())
-    if HAS_GPU:  # fixture pins dispatch="mlx" only when Metal exists
-        with pytest.raises(NotImplementedError):
-            msig.sosfilt(sos, x)
+    with msig.config_context(gpu_min_size=1, dispatch="mlx"):
+        out = np.array(msig.sosfilt(sos, x))
+    ref = _ref64(sps.sosfilt, sos, x)
+    np.testing.assert_allclose(out, ref, atol=1e-5 * np.abs(ref).max())
 
 
 def test_sosfilt_single_channel_uses_scan_under_auto(rng):
@@ -309,15 +309,12 @@ def test_sosfilt_scan_matrix(rng, dtype, sos_key, n):
     without Metal everything runs scipy on the same canonical f32 inputs."""
     sos = _MATRIX_FILTERS[sos_key].astype(dtype)
     x = rng.standard_normal((40, n)).astype(np.float32)
-    ref = sps.sosfilt(sos.astype(np.float32), x)  # all routes run the f32 filter
+    # wide filters run scipy's f32 recurrence; the narrow one runs in float64
+    ref = (_ref64(sps.sosfilt, sos, x) if sos_key == "narrowband"
+           else sps.sosfilt(sos.astype(np.float32), x))
     with msig.config_context(dispatch="auto"):
         out = np.array(msig.sosfilt(sos, x))
     tol = 1e-5 if HAS_GPU else 1e-4
-    if sos_key == "narrowband" and _SCIPY_VER < (1, 15):
-        # pre-1.15 scipy's float32 recurrence rounds in a different op order;
-        # this filter's conditioning amplifies that to ~1e-2 relative-to-max
-        # (still far below the 16% drift this test guards against)
-        tol = 1e-2
     np.testing.assert_allclose(out, ref, rtol=tol,
                                atol=tol * max(np.abs(ref).max(), 1e-9))
 
@@ -336,39 +333,21 @@ def test_sosfilt_scan_small_launches(rng):
                                    atol=1e-5 * np.abs(ref).max())
 
 
-def test_sosfiltfilt_narrowband_zi_matches_executed_filter():
-    """zi must describe the float32-rounded filter the kernel executes; the
-    f64-designed zi started narrowband cascades visibly wrong (0.298 error)."""
+def test_sosfiltfilt_narrowband_matches_float64():
     sos = sps.butter(2, 1e-4, output="sos")
     x = np.ones(60_000, np.float32)
-    # the f32-rounded coefficients form a genuinely different filter (DC-gain
-    # cancellation); every dispatch route now executes exactly that filter
-    ref = sps.sosfiltfilt(sos.astype(np.float32), x)
-    out = np.array(msig.sosfiltfilt(sos, x))
-    assert np.abs(out - ref).max() < 0.02
+    np.testing.assert_allclose(np.array(msig.sosfiltfilt(sos, x)), 1.0, atol=1e-5)
 
 
 def test_sosfilt_auto_routing_is_filter_invariant(rng):
-    """Default-auto routing (scipy vs kernel, by batch size / scan safety)
-    must never change WHICH filter runs: every route executes the float32-
-    quantized coefficients. Previously a narrowband design differed by 4.9%
-    L2 across the 31/32-channel boundary and sosfiltfilt mixed precisions
-    within one call (0.76 max error from batching alone)."""
+    """Batch size must not change which filter runs."""
     sos = sps.butter(2, 1e-4, output="sos")
     xn = rng.standard_normal(20_000).astype(np.float32)
-    with msig.config_context(dispatch="auto", warn_on_downcast=False):
-        r31 = np.array(msig.sosfilt(sos, np.tile(xn, (31, 1))))[0]
-        r32 = np.array(msig.sosfilt(sos, np.tile(xn, (32, 1))))[0]
-    tol = 1e-6 if HAS_GPU else 0.0
-    np.testing.assert_allclose(r31, r32, atol=tol * max(np.abs(r32).max(), 1e-9))
-
-    x1 = np.ones(60_000, np.float32)
-    with msig.config_context(dispatch="auto", warn_on_downcast=False):
-        o1 = np.array(msig.sosfiltfilt(sos, x1))
-        ob = np.array(msig.sosfiltfilt(sos, np.tile(x1, (32, 1))))[0]
-    np.testing.assert_allclose(o1, ob, atol=tol * max(np.abs(ob).max(), 1e-9))
-    ref = sps.sosfiltfilt(sos.astype(np.float32), x1)
-    assert np.abs(o1 - ref).max() < 0.02  # matches the f32 filter, not neither
+    ref = _ref64(sps.sosfilt, sos, xn)
+    for rows in (1, 31, 32):
+        with msig.config_context(dispatch="auto", warn_on_downcast=False):
+            out = np.array(msig.sosfilt(sos, np.tile(xn, (rows, 1))))[0]
+        np.testing.assert_allclose(out, ref, atol=5e-6 * np.abs(ref).max())
 
 
 def test_old_scipy_scan_unsafe_auto_stays_on_scipy(monkeypatch, rng):
@@ -385,7 +364,9 @@ def test_old_scipy_scan_unsafe_auto_stays_on_scipy(monkeypatch, rng):
         raise AssertionError("old-scipy scan-unsafe auto call reached Metal")
 
     monkeypatch.setattr(_sosfilt_metal, "sosfilt_gpu", unexpected_kernel)
-    sos = sps.butter(2, 1e-4, output="sos")
+    # long-lived (scan-unsafe) poles that float32 still represents exactly
+    sos = np.array([[1, 0, 0, 1, -0.998046875, 0]])
+    monkeypatch.setattr(filtering._iir_fir.System, "sensitive", False)
     x = rng.standard_normal((32, 20_000)).astype(np.float32)
     ref = sps.sosfilt(sos.astype(np.float32), x)
     with msig.config_context(dispatch="auto", warn_on_downcast=False):
@@ -415,36 +396,19 @@ def test_sosfilt_complex_zi_real_x(rng, n):
 
 
 @pytest.mark.parametrize("complex_state", [False, True])
-def test_sosfilt_auto_boundary_canonicalizes_f64_signal_and_state(rng, complex_state):
-    """The 31/32-row routing boundary must not retain f64/c128 arithmetic on
-    the scipy side while the kernel side consumes f32/c64."""
+def test_sosfilt_auto_boundary_with_state(rng, complex_state):
     sos = sps.butter(2, 1e-4, output="sos")
-    x = rng.standard_normal(20_000)  # deliberately float64
+    x = rng.standard_normal(20_000).astype(np.float32)
     zi = rng.standard_normal((1, 2))
     if complex_state:
         zi = zi + 1j * rng.standard_normal((1, 2))
-    zi_dtype = np.complex64 if complex_state else np.float32
-    ref_y, ref_zf = sps.sosfilt(
-        sos.astype(np.float32), x.astype(np.float32), zi=zi.astype(zi_dtype)
-    )
-
-    rows = {}
-    states = {}
+    ref_y, ref_zf = _ref64(sps.sosfilt, sos, x, zi)
     for batch in (31, 32):
-        xb = np.tile(x, (batch, 1))
         zib = np.tile(zi[:, None, :], (1, batch, 1))
         with msig.config_context(dispatch="auto", warn_on_downcast=False):
-            y, zf = msig.sosfilt(sos, xb, zi=zib)
-        rows[batch] = np.array(y)[0]
-        states[batch] = np.array(zf)[:, 0]
-
-    tol = 1e-6 if HAS_GPU else 0.0
-    for batch in (31, 32):
-        np.testing.assert_allclose(rows[batch], ref_y, rtol=tol,
-                                   atol=tol * max(np.abs(ref_y).max(), 1e-9))
-        np.testing.assert_allclose(states[batch], ref_zf, rtol=1e-3, atol=1e-5)
-    np.testing.assert_allclose(rows[31], rows[32], rtol=tol,
-                               atol=tol * max(np.abs(rows[32]).max(), 1e-9))
+            y, zf = msig.sosfilt(sos, np.tile(x, (batch, 1)), zi=zib)
+        np.testing.assert_allclose(np.array(y)[0], ref_y, atol=5e-6 * np.abs(ref_y).max())
+        np.testing.assert_allclose(np.asarray(zf)[:, 0], ref_zf, rtol=1e-9)
 
 
 @pytest.mark.parametrize("dispatch", ["auto", "scipy"])
@@ -452,8 +416,7 @@ def test_sosfilt_auto_boundary_canonicalizes_f64_signal_and_state(rng, complex_s
 def test_sosfilt_high_precision_state_streaming_is_chunk_invariant(
     rng, dispatch, complex_signal
 ):
-    """A c128 initial state is canonicalized before the first fallback pass;
-    carrying the returned c64 state must therefore equal one-shot filtering."""
+    """Chunks linked by the returned state must equal one-shot filtering."""
     sos = sps.butter(2, 1e-4, output="sos")
     x = rng.standard_normal(60_000)
     if complex_signal:
@@ -469,44 +432,25 @@ def test_sosfilt_high_precision_state_streaming_is_chunk_invariant(
             part, state = msig.sosfilt(sos, x[lo:hi], zi=state)
             parts.append(np.array(part))
     streamed = np.concatenate(parts)
-    np.testing.assert_allclose(streamed, np.array(whole), rtol=1e-6,
-                               atol=1e-6 * max(np.abs(whole).max().item(), 1e-9))
+    np.testing.assert_allclose(streamed, np.array(whole), rtol=0,
+                               atol=5e-6 * max(np.abs(whole).max().item(), 1e-9))
     np.testing.assert_allclose(np.array(state), np.array(whole_zf), rtol=1e-6, atol=1e-6)
 
 
-def test_sosfilt_complex_auto_boundary_uses_split_f32_planes(rng):
-    """SciPy fallback and Metal both run real/imaginary f32 recurrences, so a
-    complex signal/state cannot reveal the 31/32-row implementation boundary."""
+def test_sosfilt_complex_auto_boundary(rng):
     sos = sps.butter(2, 1e-4, output="sos")
-    x = rng.standard_normal(20_000) + 1j * rng.standard_normal(20_000)
-    zi = rng.standard_normal((1, 2)) + 1j * rng.standard_normal((1, 2))
-    xq = x.astype(np.complex64)
-    zq = zi.astype(np.complex64)
-    yr, zfr = sps.sosfilt(sos.astype(np.float32), xq.real, zi=zq.real)
-    yi, zfi = sps.sosfilt(sos.astype(np.float32), xq.imag, zi=zq.imag)
-    ref_y = yr.astype(np.complex64) + np.complex64(1j) * yi
-    ref_zf = zfr.astype(np.complex64) + np.complex64(1j) * zfi
-
-    rows = {}
+    x = (rng.standard_normal(20_000) + 1j * rng.standard_normal(20_000)).astype(np.complex64)
+    ref = _ref64(sps.sosfilt, sos, x)
     for batch in (31, 32):
-        xb = np.tile(x, (batch, 1))
-        zib = np.tile(zi[:, None, :], (1, batch, 1))
         with msig.config_context(dispatch="auto", warn_on_downcast=False):
-            y, zf = msig.sosfilt(sos, xb, zi=zib)
-        rows[batch] = np.array(y)[0]
-        np.testing.assert_allclose(rows[batch], ref_y, rtol=1e-6,
-                                   atol=1e-6 * max(np.abs(ref_y).max(), 1e-9))
-        np.testing.assert_allclose(np.array(zf)[:, 0], ref_zf, rtol=1e-3, atol=1e-5)
-    np.testing.assert_allclose(rows[31], rows[32], rtol=1e-6,
-                               atol=1e-6 * max(np.abs(rows[32]).max(), 1e-9))
+            y = np.array(msig.sosfilt(sos, np.tile(x, (batch, 1))))[0]
+        np.testing.assert_allclose(y, ref, atol=5e-6 * np.abs(ref).max())
 
 
-def test_sosfiltfilt_all_routes_share_exact_f32_zi():
-    """The direct scipy and manual/kernel routes must use the same f32
-    sosfilt_zi result; promoting rounded coefficients changed it by one ulp."""
+def test_sosfiltfilt_all_routes_agree():
     sos = sps.butter(2, 1e-4, output="sos")
     x = np.ones(60_000, np.float32)
-    ref = sps.sosfiltfilt(sos.astype(np.float32), x)
+    ref = _ref64(sps.sosfiltfilt, sos, x)
     results = {}
     contexts = {
         "scipy": {"dispatch": "scipy"},
@@ -519,7 +463,7 @@ def test_sosfiltfilt_all_routes_share_exact_f32_zi():
         with msig.config_context(warn_on_downcast=False, **kwargs):
             results[name] = np.array(msig.sosfiltfilt(sos, x))
 
-    tol = (1e-5 if _SCIPY_VER >= (1, 15) else 1e-2) if HAS_GPU else 0.0
+    tol = 1e-5
     for out in results.values():
         np.testing.assert_allclose(out, ref, rtol=tol,
                                    atol=tol * max(np.abs(ref).max(), 1e-9))
@@ -529,34 +473,29 @@ def test_sosfiltfilt_all_routes_share_exact_f32_zi():
                                    atol=tol * max(np.abs(first).max(), 1e-9))
 
 
-@pytest.mark.parametrize("func", [msig.sosfilt, msig.sosfiltfilt])
+@pytest.mark.parametrize("func", ["sosfilt", "sosfiltfilt"])
 @pytest.mark.parametrize("dispatch", ["auto", "mlx", "scipy"])
 @pytest.mark.parametrize("complex_coefficients", [False, True])
-def test_sos_rejects_filter_destabilized_by_32bit_quantization(
-    func, dispatch, complex_coefficients
-):
-    """A stable f64 design whose f32 poles cross the unit circle must fail
-    clearly and identically before any route can produce explosive output."""
+def test_sos_survives_unstable_32bit_quantization(rng, func, dispatch, complex_coefficients):
+    """Stable in float64, poles outside the unit circle once rounded."""
     sos = sps.butter(2, 5e-5, output="sos")
-    assert np.max(np.abs(np.roots([1.0, *sos[0, 4:6]]))) < 1.0
-    sos32 = sos.astype(np.float32)
-    assert np.max(np.abs(np.roots([1.0, *sos32[0, 4:6]]))) >= 1.0
     if complex_coefficients:
         sos = sos.astype(np.complex128)
-    dtype_name = "complex64" if complex_coefficients else "float32"
+    x = rng.standard_normal(30_000).astype(np.float32)
+    ref = _ref64(getattr(sps, func), sos, x)
     with msig.config_context(dispatch=dispatch, warn_on_downcast=False):
-        with pytest.raises(ValueError, match=rf"unstable after {dtype_name} quantization"):
-            func(sos, np.ones(256, np.float32))
+        out = np.array(getattr(msig, func)(sos, x))
+    np.testing.assert_allclose(out, ref, atol=1e-5 * np.abs(ref).max())
 
 
-def test_sos_rejects_numerator_lost_to_f32_underflow():
-    """A nonzero section becoming the all-zero numerator would silently turn
-    the entire cascade into zero, even though all quantized poles stay stable."""
+def test_sos_survives_numerator_underflow(rng):
+    """The first section's gain rounds to zero in float32."""
     sos = sps.butter(16, 1e-4, output="sos")
-    assert np.any(sos[0, :3] != 0)
     assert np.all(sos.astype(np.float32)[0, :3] == 0)
-    with pytest.raises(ValueError, match="numerator vanished after float32 quantization"):
-        msig.sosfilt(sos, np.ones(256, np.float32))
+    x = rng.standard_normal(200_000).astype(np.float32)
+    ref = _ref64(sps.sosfilt, sos, x)
+    np.testing.assert_allclose(np.array(msig.sosfilt(sos, x)), ref,
+                               atol=1e-4 * np.abs(ref).max())
 
 
 def test_sosfilt_preserves_explicit_integrator_semantics():
@@ -569,20 +508,14 @@ def test_sosfilt_preserves_explicit_integrator_semantics():
     np.testing.assert_allclose(out, sps.sosfilt(sos, x))
 
 
-def test_complex_sos_uses_c64_coefficient_policy():
-    """Changing only a real SOS array's dtype to complex must not silently
-    switch the scipy fallback from the documented 32-bit computation to c128."""
-    real_sos = sps.butter(2, 1e-4, output="sos").astype(np.float32)
-    complex_sos = real_sos.astype(np.complex128)
+def test_complex_dtype_does_not_change_the_filter():
+    sos = sps.butter(2, 1e-4, output="sos")
     x = np.ones(60_000, np.float32)
-    ref = sps.sosfiltfilt(complex_sos.astype(np.complex64), x)
-    with msig.config_context(dispatch="scipy", warn_on_downcast=False):
-        real_out = np.array(msig.sosfiltfilt(real_sos, x))
-        complex_out = np.array(msig.sosfiltfilt(complex_sos, x))
-    assert complex_out.dtype == np.complex64
-    np.testing.assert_allclose(complex_out, ref, rtol=1e-6)
-    np.testing.assert_allclose(complex_out.real, real_out, rtol=1e-6)
-    np.testing.assert_allclose(complex_out.imag, 0.0, atol=1e-7)
+    with msig.config_context(warn_on_downcast=False):
+        real = np.array(msig.sosfiltfilt(sos, x))
+        cplx = np.array(msig.sosfiltfilt(sos.astype(np.complex128), x))
+    assert cplx.dtype == np.complex64
+    np.testing.assert_allclose(cplx, real, atol=1e-5)
 
 
 def test_sos_coefficient_dtype_policy_is_quiet_by_default_and_strict_on_request(rng):

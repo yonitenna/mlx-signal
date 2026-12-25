@@ -188,7 +188,8 @@ than wrapping it, so for `fft`, `rfft`, `hfft`, `fftshift` and similar, use
 | CPU, MLX result | `windows`, wavelets |
 
 These cases of GPU functions run on the CPU, with a `FallbackWarning`:
-logarithmic and hyperbolic `chirp`; `deconvolve`, `lsim` and `dlsim` when the
+logarithmic and hyperbolic `chirp`; IIR filters whose response lasts over 4
+million samples; `deconvolve`, `lsim` and `dlsim` when the
 system's response does not die out; spline filters on signals shorter than the
 filter's memory; `fht` with an extreme `bias`.
 
@@ -219,18 +220,27 @@ python tests/fuzz_scipy.py --seconds 120
 `lfilter`, `filtfilt`, `sosfilt`, `sosfiltfilt`, and the default IIR path in
 `decimate` run on the GPU, including single-channel inputs. SOS and
 transfer-function filters support native `zi`/`zf`, so state can carry across
-chunks. Transfer-function filters are supported through order 16.
+chunks.
 
 Long signals use a block-parallel scan; shorter jobs use a sequential kernel
-when worthwhile, then fall back to SciPy. In the table above, transfer-function
-filtering reaches 136x at 256 channels and 29x for a single channel on-device.
+when worthwhile, and few-channel jobs that suit neither use a convolution. In
+the table above, transfer-function filtering reaches 136x at 256 channels and 29x for a single channel on-device.
 The sequential path is bit-identical to matching SciPy float32 builds. The
 parallel path typically matches to about 1e-6, with roughly 1e-5 worst-case
 error for resonant filters near its routing threshold.
 
-High-order filters with clustered poles stay on the sequential path. Complex
-coefficients and transfer-function orders above 16 fall back to SciPy with a
-`FallbackWarning`; use SOS form for those filters.
+Not every filter survives float32. `butter(4, 0.01)` in `(b, a)` form is off by
+a third when its recurrence runs in float32, and a 2nd-order section at 2e-4 of
+Nyquist by 6%. The original library ran them that way. This fork measures each
+new filter once, and where float32 misses the float64 result by more than 2e-5
+it convolves the signal with the filter's float64 impulse response instead,
+which matches SciPy's float64 output to about 1e-6. The same path runs complex
+coefficients, any order or section count, long-lived filters on few channels,
+and `method="gust"`. For the filters float32 gets wrong, `zf` is a float64 NumPy
+array; pass it back as `zi` unchanged.
+
+Under automatic dispatch, small calls still run on the CPU, where they finish
+sooner. `set_config(dispatch="mlx")` forces the GPU for every size.
 
 ## Dispatch: when the GPU is used
 

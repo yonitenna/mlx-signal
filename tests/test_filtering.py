@@ -1,5 +1,7 @@
 """Golden tests: firwin, lfilter (FIR path), filtfilt vs scipy."""
 
+import warnings
+
 import numpy as np
 import pytest
 import scipy.signal as sps
@@ -7,6 +9,7 @@ import scipy.signal as sps
 import mlx_signal_processing as msig
 from _utils import assert_close, assert_type_and_dtype
 from conftest import HAS_GPU
+from mlx_signal_processing import _iir_fir
 from mlx_signal_processing.filtering import _scipy_lfilter_f32_order_matches_metal
 
 
@@ -80,35 +83,26 @@ def test_lfilter_iir_runs_without_fallback(rng):
     _assert_tf(out, ref)
 
 
-def test_lfilter_iir_order_above_cap_falls_back(rng):
+def test_lfilter_iir_order_above_cap(rng):
     from mlx_signal_processing._lfilter_metal import MAX_ORDER
 
     x = rng.standard_normal(5000).astype(np.float32)
-    # a stable high-order denominator: 17 poles well inside the unit circle
     poles = 0.5 * np.exp(1j * np.pi * np.linspace(-0.9, 0.9, MAX_ORDER + 1))
     a = np.real(np.poly(np.concatenate([poles, np.conj(poles)])))[: MAX_ORDER + 2]
     a = a / a[0]
     b = rng.standard_normal(MAX_ORDER + 2)
-    with msig.config_context(dispatch="auto", gpu_min_size=1, warn_on_fallback=True):
-        with pytest.warns(msig.FallbackWarning, match="order"):
-            out = msig.lfilter(b, a, x)
-    ref = sps.lfilter(b.astype(np.float32), a.astype(np.float32), x)
-    assert_close(out, ref, rtol=1e-3)
-    if HAS_GPU:  # fixture pins dispatch="mlx" only when Metal exists
-        with pytest.raises(NotImplementedError):
-            msig.lfilter(b, a, x)
+    with msig.config_context(gpu_min_size=1), warnings.catch_warnings():
+        warnings.simplefilter("error", msig.FallbackWarning)
+        assert_close(msig.lfilter(b, a, x), sps.lfilter(b, a, x.astype(float)))
 
 
-def test_lfilter_iir_complex_coefficients_fall_back(rng):
+def test_lfilter_iir_complex_coefficients(rng):
     x = rng.standard_normal(5000).astype(np.float32)
     b = np.asarray([0.2 + 0.1j, 0.1], dtype=np.complex64)
     a = np.asarray([1.0, -0.4 + 0.2j], dtype=np.complex64)
-    with msig.config_context(dispatch="auto", gpu_min_size=1, warn_on_fallback=True):
-        with pytest.warns(msig.FallbackWarning, match="complex"):
-            out = msig.lfilter(b, a, x)
-    ref = sps.lfilter(b, a, x.astype(np.float32))
-    np.testing.assert_allclose(np.array(out), ref, rtol=1e-5,
-                               atol=1e-5 * np.abs(ref).max())
+    with msig.config_context(gpu_min_size=1), warnings.catch_warnings():
+        warnings.simplefilter("error", msig.FallbackWarning)
+        assert_close(msig.lfilter(b, a, x), sps.lfilter(b, a, x))
 
 
 def test_lfilter_fir_zi_runs_on_gpu_without_fallback(rng):
@@ -298,6 +292,14 @@ def _tf_f32(ba):
     return b.astype(np.float32), a.astype(np.float32)
 
 
+def _tf_ref(ba, x, fn=sps.lfilter):
+    """What the library promises: scipy's f32 recurrence, or the float64 filter
+    where that recurrence is measurably wrong."""
+    if _iir_fir.get("ba", *ba).sensitive:
+        return fn(*ba, x.astype(np.result_type(x, np.float64)))
+    return fn(*_tf_f32(ba), x)
+
+
 def _assert_tf(out, ref, tol=1e-6):
     """Bit-tight against scipy-in-f32: the sequential kernel is bit-identical
     on a probe-matching scipy build; scan blocks compose entry states in f32,
@@ -335,6 +337,8 @@ def test_lfilter_tf_sequential_bitwise(rng, ba, a0_scale):
     b32, a32 = _tf_f32(ba)
     b32, a32 = (b32 * np.float32(a0_scale)), (a32 * np.float32(a0_scale))
     x = rng.standard_normal((40, 1500)).astype(np.float32)
+    if _iir_fir.get("ba", b32, a32).sensitive:
+        pytest.skip("float32 is not accurate enough for this filter")
     ref = sps.lfilter(b32, a32, x)
     np.testing.assert_array_equal(np.array(msig.lfilter(b32, a32, x)), ref)
 
@@ -435,7 +439,7 @@ def test_filtfilt_tf_complex_x_is_route_invariant(rng):
         y_scipy = np.array(msig.filtfilt(b, a, x))
     with msig.config_context(dispatch="auto", gpu_min_size=0, warn_on_downcast=False):
         y_auto = np.array(msig.filtfilt(b, a, x))
-    tol = 1e-6 if HAS_GPU else 0.0
+    tol = 2e-6
     np.testing.assert_allclose(y_scipy, y_auto, rtol=tol,
                                atol=tol * max(np.abs(y_auto).max(), 1e-9))
 
@@ -450,10 +454,9 @@ def test_filtfilt_tf_0d_x_raises_value_error():
 @pytest.mark.parametrize("ba", _TF_FILTERS)
 @pytest.mark.parametrize("shape", [(4096,), (40, 3000), (3, 40, 4000), (2, 200_000)])
 def test_lfilter_tf_matches_scipy_f32_exact(rng, ba, shape):
-    """Sequential and scan routes both reproduce scipy's f32 recurrence."""
-    b32, a32 = _tf_f32(ba)
+    """Every route reproduces scipy (see ``_tf_ref``)."""
     x = rng.standard_normal(shape).astype(np.float32)
-    ref = sps.lfilter(b32, a32, x)
+    ref = _tf_ref(ba, x)
     out = msig.lfilter(*ba, x)
     assert_type_and_dtype(out)
     assert ref.shape == tuple(np.array(out).shape)
@@ -527,18 +530,12 @@ def test_lfilter_tf_complex_zi_real_x(rng):
     _assert_tf(y, ref_y)
 
 
-def test_lfilter_tf_narrowband_stays_sequential_and_tracks_scipy(rng):
-    """A long-lived filter is scan-unsafe: the sequential kernel (or scipy on
-    non-matching builds) runs, and the result still tracks the f32 filter."""
-    b, a = sps.butter(2, 1e-3)
-    b32, a32 = b.astype(np.float32), a.astype(np.float32)
+def test_lfilter_tf_narrowband_matches_float64(rng):
+    b, a = sps.butter(4, 0.01)  # a float32 recurrence is off by a third here
     x = rng.standard_normal((40, 100_000)).astype(np.float32)
-    ref = sps.lfilter(b32, a32, x)
-    # Older scipy builds do not contract the recurrence's multiply-adds.  The
-    # resulting drift is most visible for this deliberately long-lived filter
-    # (the Metal/FMA result is closer to the float64 ideal on the floor build).
-    tol = 1e-5 if _TF_EXACT else 5e-4
-    _assert_tf(msig.lfilter(b, a, x), ref, tol=tol)
+    ref = sps.lfilter(b, a, x.astype(float))
+    np.testing.assert_allclose(np.array(msig.lfilter(b, a, x)), ref,
+                               atol=3e-6 * np.abs(ref).max(), rtol=0)
 
 
 def test_lfilter_tf_auto_routing_is_filter_invariant(rng):
@@ -616,16 +613,16 @@ def test_lfilter_tf_validation(rng):
         msig.lfilter([1.0, 0.2], [1.0, -0.5], x, zi=np.zeros(3, np.float32))
 
 
-def test_lfilter_tf_rejects_filter_destabilized_by_f32_quantization():
-    """Mirror of the SOS guard: a stable f64 design whose f32 poles cross the
-    unit circle must fail identically before any route runs it."""
+def test_lfilter_tf_survives_unstable_f32_quantization(rng):
+    """Stable in float64, poles outside the unit circle once rounded."""
     b, a = sps.butter(2, 5e-5)
-    assert np.max(np.abs(np.roots(a))) < 1.0
     assert np.max(np.abs(np.roots(a.astype(np.float32).astype(np.float64)))) >= 1.0
+    x = rng.standard_normal(50_000).astype(np.float32)
+    ref = sps.lfilter(b, a, x.astype(float))
     for dispatch in ("auto", "scipy"):
-        with msig.config_context(dispatch=dispatch, warn_on_downcast=False):
-            with pytest.raises(ValueError, match="unstable after float32 quantization"):
-                msig.lfilter(b, a, np.ones(256, np.float32))
+        with msig.config_context(dispatch=dispatch, gpu_min_size=1, warn_on_downcast=False):
+            out = np.array(msig.lfilter(b, a, x))
+        np.testing.assert_allclose(out, ref, atol=5e-6 * np.abs(ref).max(), rtol=0)
 
 
 def test_lfilter_tf_explicit_integrator_still_allowed(rng):
@@ -701,11 +698,10 @@ def test_filtfilt_tf_zero_phase_property(rng):
     assert abs(int(np.argmax(np.abs(y))) - 1024) <= 1
 
 
-def test_filtfilt_tf_gust_falls_back(rng):
-    x = rng.standard_normal(5000).astype(np.float32)
+def test_filtfilt_tf_gust(rng):
+    x = rng.standard_normal((3, 5000)).astype(np.float32)
     b, a = sps.butter(3, 0.2)
-    with msig.config_context(dispatch="auto", gpu_min_size=1, warn_on_fallback=True):
-        with pytest.warns(msig.FallbackWarning, match="gust"):
-            out = msig.filtfilt(b, a, x, method="gust")
-    ref = sps.filtfilt(b.astype(np.float32), a.astype(np.float32), x, method="gust")
-    assert_close(out, ref, rtol=1e-3)
+    with msig.config_context(gpu_min_size=1), warnings.catch_warnings():
+        warnings.simplefilter("error", msig.FallbackWarning)
+        out = msig.filtfilt(b, a, x, method="gust")
+    assert_close(out, sps.filtfilt(b, a, x.astype(float), method="gust"), rtol=1e-4)

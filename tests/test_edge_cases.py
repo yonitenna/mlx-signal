@@ -139,17 +139,13 @@ def test_fft_length_one_axis(rng):
 
 
 def test_sosfilt_narrowband_long_signal_accurate(rng):
-    """Poles at radius ~0.99996: the block scan is numerically unsafe here,
-    so the dispatcher must route to the sequential kernel and match scipy-f32.
-    """
+    """Poles at radius ~0.99996, which float32 coefficients cannot represent."""
     sos = sps.butter(2, 1e-5, output="sos")
     x = np.zeros(200_000, dtype=np.float32)
     x[0] = 1.0
-    # every dispatch route executes the float32-quantized filter
-    ref = sps.sosfilt(sos.astype(np.float32), x)
+    ref = sps.sosfilt(sos, x.astype(float))
     out = np.array(msig.sosfilt(sos, x))
-    scale = np.abs(ref).max()
-    np.testing.assert_allclose(out, ref, atol=1e-4 * scale)
+    np.testing.assert_allclose(out, ref, atol=1e-5 * np.abs(ref).max())
 
 
 def test_sosfilt_wideband_still_uses_scan(rng):
@@ -180,11 +176,8 @@ def test_sosfiltfilt_complex_sos_matches_scipy(rng):
             warnings.simplefilter("ignore")
             out = msig.sosfiltfilt(sos, x)
     assert_close(out, ref, rtol=1e-3, atol_frac=1e-4)
-    if HAS_GPU:
-        # under pinned dispatch="mlx" the capability gap raises cleanly instead
-        # of dying inside real-valued zi construction
-        with pytest.raises(NotImplementedError, match="complex sos"):
-            msig.sosfiltfilt(sos, x)
+    with msig.config_context(dispatch="mlx"):
+        assert_close(msig.sosfiltfilt(sos, x), ref, rtol=1e-3, atol_frac=1e-4)
 
 
 def test_resample_complex_window_matches_scipy(rng):

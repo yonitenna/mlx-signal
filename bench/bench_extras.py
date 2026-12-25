@@ -64,7 +64,8 @@ def cases():
     yield "cspline1d_eval 2^20", "cspline1d_eval", (x20, R.uniform(0, 1 << 20, 1 << 20)), {}
     yield "symiirorder1 2^20", "symiirorder1", (x20, 1.0, 0.7), {}
     yield "symiirorder2 2^20", "symiirorder2", (x20, 0.8, 0.5), {}
-    yield "deconvolve 2^20/64", "deconvolve", (x20, np.r_[1, 0.5 * R.dirichlet(np.ones(63))]), {}
+    yield "deconvolve 2^15/64", "deconvolve", (
+        x20[: 1 << 15], np.r_[1, 0.5 * R.dirichlet(np.ones(63))]), {}
     yield "dlsim 4 states 2^18", "dlsim", ((*ss, 1), x20[: 1 << 18]), {}
     yield "lsim 2 states 2^18", "lsim", (lti, x20[: 1 << 18], np.arange(1 << 18) * 0.05), {}
     yield "vectorstrength 2^20 x 16", "vectorstrength", (
@@ -78,10 +79,22 @@ def cases():
     yield "fft.dctn 1024^2", "fft.dctn", (i1,), {}
     yield "fft.dst 64x65536", "fft.dst", (b,), {}
     yield "fft.fht 64x65536", "fft.fht", (b, 0.01, 0.5), {}
+    ba, narrow = sps.butter(4, 0.2), sps.butter(4, 0.01)
+    sos, thin = sps.butter(8, 0.2, output="sos"), sps.butter(4, 1e-3, output="sos")
+    turn = np.exp(0.5j * np.arange(5))
+    zi = np.zeros(4)
+    for tag, v in (("2^22", x22), ("64x65536", b), ("2^14", x20[: 1 << 14])):
+        yield f"lfilter {tag}", "lfilter", (*ba, v), {}
+        yield f"lfilter narrow {tag}", "lfilter", (*narrow, v), {}
+        yield f"lfilter complex {tag}", "lfilter", (ba[0] * turn, ba[1] * turn, v), {}
+        yield f"sosfilt {tag}", "sosfilt", (sos, v), {}
+        yield f"sosfilt narrow {tag}", "sosfilt", (thin, v), {}
+        yield f"sosfiltfilt narrow {tag}", "sosfiltfilt", (thin, v), {}
+        yield f"filtfilt gust {tag}", "filtfilt", (*ba, v), dict(method="gust", irlen=200)
+    yield "lfilter narrow zi 2^22", "lfilter", (*narrow, x22), dict(zi=zi)
     # stay on the CPU by design; listed to show how small the work is
     yield "design: butter(8) sos", "butter", (8, 0.2), dict(output="sos")
     yield "design: firwin 1001", "firwin", (1001, 0.2), {}
-    yield "design: remez 101", "remez", (101, [0, 0.1, 0.2, 0.5], [1, 0]), {}
     yield "design: freqz 8192", "freqz", (sps.firwin(101, 0.2), 1, 8192), {}
 
 

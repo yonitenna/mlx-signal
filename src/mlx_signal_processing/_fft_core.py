@@ -55,15 +55,21 @@ def _one_point(a: mx.array, axis: int) -> mx.array:
     return mx.zeros(shape, dtype=a.dtype)
 
 
-def _last_axis(fn, a, n, length, axis):
+def _last_axis(fn, a, n, length, axis, keep=None):
     """Run a 1-D transform on contiguous data along the last axis.
 
     MLX 0.33's Metal FFT reads other layouts through a strided path that
     returns wrong values, without an error, at scattered lengths (866, 915,
-    1016, 1154, 1270, ...) once there are two or more signals.
+    1016, 1154, 1270, ...) once there are two or more signals. Cropping to
+    ``n`` creates such a layout too, so it happens here: ``keep`` input samples.
     """
     if not mx.metal.is_available():
         return fn(a, n=n, axis=axis)
+    keep = length if keep is None else keep
+    if a.shape[axis] > keep:
+        crop = [slice(None)] * a.ndim
+        crop[axis] = slice(0, keep)
+        a = a[tuple(crop)]
     if axis % a.ndim == a.ndim - 1:
         return fn(mx.contiguous(a), n=n, axis=-1, **_kw(length))
     out = fn(mx.contiguous(mx.moveaxis(a, axis, -1)), n=n, axis=-1, **_kw(length))
@@ -93,7 +99,7 @@ def irfft(a, n=None, axis=-1):
         out = _fourstep.irfft_large(a, length, axis)
         if out is not None:
             return out
-    return _last_axis(mx.fft.irfft, a, n, length, axis)
+    return _last_axis(mx.fft.irfft, a, length, length, axis, length // 2 + 1)
 
 
 def fft(a, n=None, axis=-1):

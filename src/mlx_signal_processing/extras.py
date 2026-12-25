@@ -8,6 +8,7 @@ the wavelets mirror cupyx.scipy.signal, because scipy removed them in 1.15).
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 import warnings
@@ -437,14 +438,22 @@ class ZoomFFT(_Chirp):
         self._setup(ref)
 
 
+# building the chirps costs more than applying them
+_czt_plan = functools.lru_cache(maxsize=16)(CZT)
+_zoom_plan = functools.lru_cache(maxsize=16)(ZoomFFT)
+
+
 def czt(x, m=None, w=None, a=1 + 0j, *, axis=-1):
     """Chirp z-transform along ``axis``."""
-    return CZT(np.shape(x)[axis], m=m, w=w, a=a)(x, axis=axis)
+    w, a = (v.item() if isinstance(v, np.ndarray | mx.array) else v for v in (w, a))
+    return _czt_plan(np.shape(x)[axis], m=m, w=w, a=a)(x, axis=axis)
 
 
 def zoom_fft(x, fn, m=None, *, fs=2, endpoint=False, axis=-1):
     """DFT of ``x`` at ``m`` points over the frequency range ``fn`` only."""
-    return ZoomFFT(np.shape(x)[axis], fn, m=m, fs=fs, endpoint=endpoint)(x, axis=axis)
+    fn = to_numpy(fn)
+    fn = float(fn) if np.ndim(fn) == 0 else tuple(np.asarray(fn, np.float64).tolist())
+    return _zoom_plan(np.shape(x)[axis], fn, m=m, fs=fs, endpoint=endpoint)(x, axis=axis)
 
 
 def czt_points(m, w=None, a=1 + 0j):

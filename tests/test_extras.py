@@ -159,15 +159,18 @@ def test_fft_off_the_last_axis(rng, fn):
     # lengths where MLX 0.33's strided Metal FFT returns garbage, and neighbours
     import scipy.fft
 
-    for n in (512, 864, 866, 915, 1016, 1154, 1270, 1308, 1544):
+    for n in (512, 866, 915, 1016, 1154, 1270, 1308, 1544, 1016 + 150, 1203 + 150, 1281 + 150):
         x = rng.standard_normal((2, n, 3))
         if fn == "irfft":
             x = scipy.fft.rfft(x, axis=1)
         elif fn[0] != "r":
             x = x + 1j * rng.standard_normal(x.shape)
         x32 = x.astype(np.complex64 if np.iscomplexobj(x) else np.float32)
-        want = getattr(scipy.fft, fn)(x, axis=1)
-        assert_close(getattr(_fft_core, fn)(mx.array(x32), axis=1), want)
+        for size in (None, n):  # irfft's default length is 2 * (n // 2)
+            want = getattr(scipy.fft, fn)(x, size, axis=1)
+            assert_close(getattr(_fft_core, fn)(mx.array(x32), size, axis=1), want)
+        want = getattr(scipy.fft, fn)(x, n - 150, axis=1)  # cropped input
+        assert_close(getattr(_fft_core, fn)(mx.array(x32), n - 150, axis=1), want)
 
 
 @pytest.mark.parametrize("cols", [1, 2, 4, 5, 64])

@@ -633,7 +633,7 @@ def decimate(x, q, n=None, ftype="iir", axis=-1, zero_phase=True):
     (a hamming-window ``firwin(20*q+1, 1/q)`` filter applied via upfirdn); the
     default ``ftype="iir"`` (order-8 Chebyshev I) runs through the batched
     GPU :func:`~mlx_signal_processing.sosfiltfilt`/:func:`~mlx_signal_processing.sosfilt` kernel.
-    ``dlti`` instances fall back to scipy.
+    ``dlti`` instances run through the same filters.
     """
     q = int(q)
     if q < 1:
@@ -642,31 +642,37 @@ def decimate(x, q, n=None, ftype="iir", axis=-1, zero_phase=True):
     if ftype == "iir":
         from scipy.signal import cheby1
 
-        from .filtering import _validate_sos_np, sosfilt, sosfiltfilt
+        from .filtering import sosfilt, sosfiltfilt
 
         if n is None:
             n = 8
-        # This design is internal, not a user-supplied f64 coefficient array:
-        # canonicalize and validate it without tripping float64="strict". The
-        # public sosfilt call below sees the resulting f32 SOS.
-        sos = _validate_sos_np(
-            cheby1(int(n), 0.05, 0.8 / q, output="sos"), apply_dtype_policy=False
-        )
-        if zero_phase:
-            y = sosfiltfilt(sos, x, axis=axis)
-        else:
-            y = sosfilt(sos, x, axis=axis)
+        # an internal design, so float64="strict" must not reject it
+        sos = cheby1(int(n), 0.05, 0.8 / q, output="sos")
+        y = (sosfiltfilt if zero_phase else sosfilt)(sos, x, axis=axis, _policy=False)
         sl = [slice(None)] * y.ndim
         sl[axis] = slice(None, None, q)
         return y[tuple(sl)]
+    b = None
     if ftype != "fir":
-        capability_fallback("decimate", f"ftype={ftype!r} (dlti systems have no MLX path)")
-        import scipy.signal as sps
+        from scipy.signal import dlti, zpk2sos
 
-        return result_to_mlx(
-            sps.decimate(signal_np(x), q, n=n, ftype=ftype, axis=axis,
-                         zero_phase=zero_phase)
-        )
+        from .filtering import filtfilt, lfilter, sosfilt, sosfiltfilt
+
+        if not isinstance(ftype, dlti):
+            raise ValueError("invalid ftype")
+        zpk = ftype.to_zpk()
+        if zpk.poles.size:
+            if np.iscomplexobj(zpk.gain) or np.iscomplexobj(ftype.to_tf().den):
+                tf = ftype.to_tf()
+                y = (filtfilt if zero_phase else lfilter)(tf.num, tf.den, x, axis=axis)
+            else:
+                sos = zpk2sos(zpk.zeros, zpk.poles, zpk.gain)
+                y = (sosfiltfilt if zero_phase else sosfilt)(sos, x, axis=axis, _policy=False)
+            sl = [slice(None)] * y.ndim
+            sl[axis] = slice(None, None, q)
+            return y[tuple(sl)]
+        tf = ftype.to_tf()
+        b = np.atleast_1d(tf.num / tf.den)
 
     if n is None:
         half_len = 10 * q
@@ -675,7 +681,8 @@ def decimate(x, q, n=None, ftype="iir", axis=-1, zero_phase=True):
 
     from scipy.signal import firwin
 
-    b = np.asarray(firwin(n + 1, 1.0 / q, window="hamming"), dtype=np.float64)
+    if b is None:
+        b = np.asarray(firwin(n + 1, 1.0 / q, window="hamming"), dtype=np.float64)
 
     xa = to_mlx(x)
     if zero_phase:
