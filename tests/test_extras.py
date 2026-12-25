@@ -9,6 +9,7 @@ import scipy.signal as sps
 import mlx_signal_processing as sig
 from _utils import as_np, assert_close
 from fuzz_scipy import CASES, run_one
+from mlx_signal_processing import _fft_core
 
 
 @pytest.mark.skipif(
@@ -29,30 +30,29 @@ def test_random_cases_match_scipy(name):
 def test_large_fft_lengths(rng, n):
     x = rng.standard_normal(n).astype(np.float32)
     z = (x + 1j * rng.standard_normal(n)).astype(np.complex64)
-    assert_close(sig.fft.fft(z), scipy.fft.fft(z.astype(complex)))
-    assert_close(sig.fft.rfft(x), scipy.fft.rfft(x.astype(float)))
+    assert_close(_fft_core.fft(mx.array(z)), scipy.fft.fft(z.astype(complex)))
+    assert_close(_fft_core.rfft(mx.array(x)), scipy.fft.rfft(x.astype(float)))
     spec = z[: n // 2 + 1]
-    assert_close(sig.fft.irfft(spec, n), scipy.fft.irfft(spec.astype(complex), n))
+    assert_close(_fft_core.irfft(mx.array(spec), n), scipy.fft.irfft(spec.astype(complex), n))
     assert_close(sig.fft.dct(x), scipy.fft.dct(x.astype(float)), atol_frac=2e-5)
 
 
 def test_large_axis_inside_nd_fft(rng):
     x = rng.standard_normal((2, (1 << 19) + 2)).astype(np.float32)
-    assert_close(sig.fft.fft2(x), scipy.fft.fft2(x.astype(float)))
-    back = sig.fft.irfftn(sig.fft.rfftn(x), s=x.shape)
-    assert_close(back, x)
+    assert_close(sig.fft.ihfft2(x), scipy.fft.ihfft2(x.astype(float)))
+    assert_close(sig.fft.hfft2(sig.fft.ihfft2(x), s=x.shape), x)
 
 
 def test_fft_rejects_bad_arguments():
     x = np.ones(8, np.float32)
     with pytest.raises(ValueError):
-        sig.fft.fft(x, norm="nope")
+        sig.fft.hfft2(x[None], norm="nope")
     with pytest.raises(ValueError):
-        sig.fft.fft(x, n=0)
+        sig.fft.dct(x, n=0)
     with pytest.raises(ValueError):
-        sig.fft.fftn(x, axes=[0, 0])
+        sig.fft.hfftn(x, axes=[0, 0])
     with pytest.raises(TypeError):
-        sig.fft.rfft(x.astype(np.complex64))
+        sig.fft.ihfftn(x.astype(np.complex64))
     with pytest.raises(ValueError):
         sig.fft.dct(x[:1], type=1)
 
@@ -142,13 +142,52 @@ def test_waveforms_keep_phase_on_long_time_axes():
     np.testing.assert_allclose(as_np(got), sps.chirp(t, 1, 4000, 200), atol=1e-6)
 
 
-def test_sequential_functions_follow_the_fallback_policy(rng):
-    x = rng.standard_normal(64).astype(np.float32)
+def test_unrepresentable_systems_fall_back_loudly(rng):
+    x = rng.standard_normal(4000).astype(np.float32)
+    unstable = np.array([1.0, -1.5])
     with sig.config_context(dispatch="mlx"), pytest.raises(NotImplementedError):
-        sig.cspline1d(x)
-    with sig.config_context(dispatch="auto", gpu_min_size=1, warn_on_fallback=True):
-        with pytest.warns(sig.FallbackWarning):
-            assert_close(sig.cspline1d(x), sps.cspline1d(x))
+        sig.deconvolve(x, unstable)
+    cfg = dict(dispatch="auto", gpu_min_size=1, warn_on_fallback=True)
+    with sig.config_context(**cfg), pytest.warns(sig.FallbackWarning):
+        sig.dlsim(([[1.0]], [[1.0]], [[1.0]], [[0.0]], 1), x)
+    with sig.config_context(**cfg), pytest.warns(sig.FallbackWarning):
+        assert_close(sig.cspline1d(x[:9]), sps.cspline1d(x[:9].astype(float)))
+
+
+@pytest.mark.parametrize("fn", ["fft", "ifft", "rfft", "irfft"])
+def test_fft_off_the_last_axis(rng, fn):
+    # lengths where MLX 0.33's strided Metal FFT returns garbage, and neighbours
+    import scipy.fft
+
+    for n in (512, 864, 866, 915, 1016, 1154, 1270, 1308, 1544):
+        x = rng.standard_normal((2, n, 3))
+        if fn == "irfft":
+            x = scipy.fft.rfft(x, axis=1)
+        elif fn[0] != "r":
+            x = x + 1j * rng.standard_normal(x.shape)
+        x32 = x.astype(np.complex64 if np.iscomplexobj(x) else np.float32)
+        want = getattr(scipy.fft, fn)(x, axis=1)
+        assert_close(getattr(_fft_core, fn)(mx.array(x32), axis=1), want)
+
+
+@pytest.mark.parametrize("cols", [1, 2, 4, 5, 64])
+def test_matmul_is_full_precision(rng, cols):
+    from mlx_signal_processing._array import matmul
+
+    a, b = rng.random((70, 90)), rng.random((90, cols))
+    got = as_np(matmul(mx.array(a.astype(np.float32)), mx.array(b.astype(np.float32))))
+    np.testing.assert_allclose(got, a @ b, rtol=2e-6)
+
+
+def test_unit_impulse():
+    np.testing.assert_array_equal(as_np(sig.unit_impulse(7, "mid")), sps.unit_impulse(7, "mid"))
+    np.testing.assert_array_equal(as_np(sig.unit_impulse((3, 4), 1)), sps.unit_impulse((3, 4), 1))
+
+
+def test_chirp_phase_after_a_million_cycles():
+    t = 1000 + np.arange(5000) / 48000.0
+    want = sps.chirp(t, 1000.0, 2000.0, 1500.0)
+    np.testing.assert_allclose(as_np(sig.chirp(t, 1000.0, 2000.0, 1500.0)), want, atol=2e-5)
 
 
 CUPY_SIGNAL = """
@@ -177,4 +216,11 @@ def test_every_cupyx_signal_name_exists():
 
 def test_windows_module():
     assert_close(sig.windows.kaiser(64, 8.0), sps.windows.kaiser(64, 8.0))
-    assert all(hasattr(sig.windows, n) for n in sps.windows.__all__)
+    in_mlx = {"bartlett", "blackman", "hamming", "hann"}
+    assert {n for n in sps.windows.__all__ if not hasattr(sig.windows, n)} == in_mlx
+
+
+def test_does_not_duplicate_mlx():
+    assert not set(sig.fft.__all__) & set(dir(mx.fft))
+    # same names, different functions: N-D scipy convolution and a square wave
+    assert {n for n in sig.__all__ if hasattr(mx, n)} == {"convolve", "fft", "square"}

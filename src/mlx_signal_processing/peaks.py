@@ -25,7 +25,8 @@ import numpy as np
 from ._array import to_numpy
 from ._config import use_mlx
 
-__all__ = ["find_peaks", "peak_prominences", "peak_widths"]
+__all__ = ["argrelextrema", "argrelmax", "argrelmin", "find_peaks", "peak_prominences",
+           "peak_widths"]
 
 
 def _as_1d_f64(x) -> np.ndarray:
@@ -453,3 +454,63 @@ def find_peaks(
         peaks, properties, _ = _apply_keep(peaks, properties, keep)
 
     return peaks, properties
+
+
+_COMPARE = {np.greater: mx.greater, np.greater_equal: mx.greater_equal,
+            np.less: mx.less, np.less_equal: mx.less_equal}
+
+
+def argrelextrema(data, comparator, axis=0, order=1, mode="clip"):
+    """Indices of relative extrema, as a tuple of NumPy arrays (scipy-exact).
+
+    float32 data and NumPy's ordering comparators run on the GPU; float64 data
+    keeps scipy's exact comparisons on the CPU.
+    """
+    import scipy.signal as sps
+
+    from . import _peaks_metal
+
+    f32 = getattr(data, "dtype", None) in (np.float32, mx.float32)
+    if (not f32 or comparator not in _COMPARE or mode not in ("clip", "wrap") or data.ndim == 0
+            or int(order) != order or not 1 <= order <= 256 or not use_mlx(data.size * order)):
+        return sps.argrelextrema(to_numpy(data), comparator, axis, order, mode)
+    x = data if isinstance(data, mx.array) else mx.array(np.array(data, order="C"))
+    if mx.metal.is_available() and _peaks_metal.has_f32_denormals_gpu(x.reshape(-1)):
+        return sps.argrelextrema(to_numpy(data), comparator, axis, order, mode)
+    x = mx.moveaxis(x, axis, -1)
+    n, order = x.shape[-1], int(order)
+    cmp = _COMPARE[comparator]
+    idx = np.arange(-order, n + order)
+    idx = np.clip(idx, 0, n - 1) if mode == "clip" else idx % n
+    p = mx.take(x, mx.array(idx.astype(np.int32)), axis=-1)
+    if order <= 4:
+        keep = mx.ones(x.shape, dtype=mx.bool_)
+        for k in (*range(order), *range(order + 1, 2 * order + 1)):
+            keep = keep & cmp(x, p[..., k : k + n])
+    else:
+        # compare with the extreme of each side's window; doubling windows
+        # needs log2(order) passes. NaNs never satisfy a comparison in scipy
+        # and must not vanish inside max/min.
+        best = mx.maximum if comparator in (np.greater, np.greater_equal) else mx.minimum
+        bad = mx.isnan(p).astype(mx.float32)
+        span = 1
+        win, nan = p, bad
+        while span < order:
+            step = min(span, order - span)
+            win = best(win[..., : win.shape[-1] - step], win[..., step:])
+            nan = mx.maximum(nan[..., : nan.shape[-1] - step], nan[..., step:])
+            span += step
+        lo, hi = slice(0, n), slice(order + 1, order + 1 + n)
+        keep = cmp(x, win[..., lo]) & cmp(x, win[..., hi])
+        keep = keep & (nan[..., lo] == 0) & (nan[..., hi] == 0)
+    return np.nonzero(np.array(mx.moveaxis(keep, -1, axis)))
+
+
+def argrelmax(data, axis=0, order=1, mode="clip"):
+    """Indices of relative maxima."""
+    return argrelextrema(data, np.greater, axis, order, mode)
+
+
+def argrelmin(data, axis=0, order=1, mode="clip"):
+    """Indices of relative minima."""
+    return argrelextrema(data, np.less, axis, order, mode)

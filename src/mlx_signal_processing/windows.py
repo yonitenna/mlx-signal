@@ -46,8 +46,10 @@ def _window_fn(name):
     return window
 
 
-#: every scipy.signal.windows function: float64 on the host, float32 MLX result
+# The scipy.signal.windows functions MLX lacks: float64 on the host, float32 MLX
+# result. ``get_window`` makes the periodic form of every window, MLX's included.
+_IN_MLX = ("bartlett", "blackman", "hamming", "hann")
 for _n in _sp_windows.__all__:
-    if _n != "get_window":
+    if _n != "get_window" and _n not in _IN_MLX:
         globals()[_n] = _window_fn(_n)
         __all__.append(_n)

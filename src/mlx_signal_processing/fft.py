@@ -1,20 +1,24 @@
-"""scipy.fft-compatible transforms on the GPU (the ``cupyx.scipy.fft`` surface).
+"""The parts of ``scipy.fft`` that ``mlx.core.fft`` does not have, on the GPU.
 
-Results are float32/complex64 MLX arrays. All lengths are safe: transforms that
-MLX's Metal FFT cannot run correctly go through this library's four-step
-decomposition (see ``_fft_core``), including inside n-d transforms.
+Cosine, sine and Hankel transforms, and the 2-D and n-D Hermitian FFTs. For
+``fft``, ``rfft``, ``hfft``, ``fftshift`` and the like, use ``mlx.core.fft``.
 
-``workers``, ``plan`` and ``overwrite_x`` are accepted and ignored. ``fht`` and
-``ifht`` run on the CPU in float64.
+Results are float32/complex64 MLX arrays. Lengths that MLX's Metal FFT cannot
+run correctly go through this library's own decomposition (see ``_fft_core``).
+
+``workers``, ``plan`` and ``overwrite_x`` are accepted and ignored.
 """
 
 from __future__ import annotations
 
+import functools
 import math
+import warnings
 
 import mlx.core as mx
 import numpy as np
 import scipy.fft as _spfft
+from scipy.special import loggamma, poch
 
 from . import _fft_core as _core
 from ._array import input_size, result_to_mlx, signal_np, to_mlx
@@ -22,12 +26,8 @@ from ._cache import TWIDDLES
 from ._config import capability_fallback, use_mlx
 from ._fft import next_fast_len
 
-__all__ = [
-    "dct", "dctn", "dst", "dstn", "fft", "fft2", "fftfreq", "fftn", "fftshift", "fht",
-    "hfft", "hfft2", "hfftn", "idct", "idctn", "idst", "idstn", "ifft", "ifft2", "ifftn",
-    "ifftshift", "ifht", "ihfft", "ihfft2", "ihfftn", "irfft", "irfft2", "irfftn",
-    "next_fast_len", "rfft", "rfft2", "rfftfreq", "rfftn",
-]
+__all__ = ["dct", "dctn", "dst", "dstn", "fht", "hfft2", "hfftn", "idct", "idctn", "idst",
+           "idstn", "ifht", "ihfft2", "ihfftn", "next_fast_len"]
 
 _NORMS = (None, "backward", "ortho", "forward")
 
@@ -102,61 +102,7 @@ def _host(name, x, *args, **kwargs):
     return result_to_mlx(getattr(_spfft, name)(signal_np(x), *args, **kwargs))
 
 
-# ---------------------------------------------------------------------------
-# 1-D
-# ---------------------------------------------------------------------------
-
-
-def fft(x, n=None, axis=-1, norm=None, overwrite_x=False, *, workers=None, plan=None):
-    norm = _check_norm(norm)
-    if not use_mlx(max(input_size(x), n or 0)):
-        return _host("fft", x, n, axis, norm)
-    a = to_mlx(x)
-    n = _length(a, n, axis)
-    return _scale(_core.fft(a, n=n, axis=axis), n, norm, False)
-
-
-def ifft(x, n=None, axis=-1, norm=None, overwrite_x=False, *, workers=None, plan=None):
-    norm = _check_norm(norm)
-    if not use_mlx(max(input_size(x), n or 0)):
-        return _host("ifft", x, n, axis, norm)
-    a = to_mlx(x)
-    n = _length(a, n, axis)
-    return _scale(_core.ifft(a, n=n, axis=axis), n, norm, True)
-
-
-def rfft(x, n=None, axis=-1, norm=None, overwrite_x=False, *, workers=None, plan=None):
-    norm = _check_norm(norm)
-    if not use_mlx(max(input_size(x), n or 0)):
-        return _host("rfft", x, n, axis, norm)
-    a = _real_input(x, "rfft")
-    n = _length(a, n, axis)
-    return _scale(_core.rfft(a, n=n, axis=axis), n, norm, False)
-
-
-def irfft(x, n=None, axis=-1, norm=None, overwrite_x=False, *, workers=None, plan=None):
-    norm = _check_norm(norm)
-    if not use_mlx(max(input_size(x), n or 0)):
-        return _host("irfft", x, n, axis, norm)
-    a = to_mlx(x)
-    n = 2 * (_length(a, None, axis) - 1) if n is None else n
-    n = _length(a, n, axis)
-    return _scale(_core.irfft(_hermitian(a, n, axis), n=n, axis=axis), n, norm, True)
-
-
 _SWAP = {"backward": "forward", "forward": "backward", "ortho": "ortho"}
-
-
-def hfft(x, n=None, axis=-1, norm=None, overwrite_x=False, *, workers=None, plan=None):
-    """FFT of a signal with Hermitian symmetry: a real spectrum."""
-    norm = _check_norm(norm)
-    a = to_mlx(x)
-    return irfft(mx.conj(a) if a.dtype == mx.complex64 else a, n, axis, _SWAP[norm])
-
-
-def ihfft(x, n=None, axis=-1, norm=None, overwrite_x=False, *, workers=None, plan=None):
-    norm = _check_norm(norm)
-    return mx.conj(rfft(_real_input(x, "ihfft"), n, axis, _SWAP[norm]))
 
 
 # ---------------------------------------------------------------------------
@@ -191,31 +137,7 @@ def _nd_work(x, s):
     return max(input_size(x), int(np.prod(np.abs(s))) if s is not None else 0)
 
 
-def fftn(x, s=None, axes=None, norm=None, overwrite_x=False, *, workers=None, plan=None):
-    norm = _check_norm(norm)
-    if not use_mlx(_nd_work(x, s)):
-        return _host("fftn", x, s, axes, norm)
-    a = to_mlx(x)
-    s, axes = _shape_axes(a, s, axes)
-    a = a.astype(mx.complex64)
-    for n, ax in zip(s, axes, strict=True):
-        a = _core.fft(a, n=n, axis=ax)
-    return _scale(a, math.prod(s), norm, False)
-
-
-def ifftn(x, s=None, axes=None, norm=None, overwrite_x=False, *, workers=None, plan=None):
-    norm = _check_norm(norm)
-    if not use_mlx(_nd_work(x, s)):
-        return _host("ifftn", x, s, axes, norm)
-    a = to_mlx(x)
-    s, axes = _shape_axes(a, s, axes)
-    a = a.astype(mx.complex64)
-    for n, ax in zip(s, axes, strict=True):
-        a = _core.ifft(a, n=n, axis=ax)
-    return _scale(a, math.prod(s), norm, True)
-
-
-def rfftn(x, s=None, axes=None, norm=None, overwrite_x=False, *, workers=None, plan=None):
+def _rfftn(x, s=None, axes=None, norm=None):
     norm = _check_norm(norm)
     if not use_mlx(_nd_work(x, s)):
         return _host("rfftn", x, s, axes, norm)
@@ -229,7 +151,7 @@ def rfftn(x, s=None, axes=None, norm=None, overwrite_x=False, *, workers=None, p
     return _scale(a, math.prod(s), norm, False)
 
 
-def irfftn(x, s=None, axes=None, norm=None, overwrite_x=False, *, workers=None, plan=None):
+def _irfftn(x, s=None, axes=None, norm=None):
     norm = _check_norm(norm)
     if not use_mlx(_nd_work(x, s)):
         return _host("irfftn", x, s, axes, norm)
@@ -250,12 +172,12 @@ def irfftn(x, s=None, axes=None, norm=None, overwrite_x=False, *, workers=None, 
 def hfftn(x, s=None, axes=None, norm=None, overwrite_x=False, *, workers=None, plan=None):
     norm = _check_norm(norm)
     a = to_mlx(x)
-    return irfftn(mx.conj(a) if a.dtype == mx.complex64 else a, s, axes, _SWAP[norm])
+    return _irfftn(mx.conj(a) if a.dtype == mx.complex64 else a, s, axes, _SWAP[norm])
 
 
 def ihfftn(x, s=None, axes=None, norm=None, overwrite_x=False, *, workers=None, plan=None):
     norm = _check_norm(norm)
-    return mx.conj(rfftn(_real_input(x, "ihfftn"), s, axes, _SWAP[norm]))
+    return mx.conj(_rfftn(_real_input(x, "ihfftn"), s, axes, _SWAP[norm]))
 
 
 def _two_d(fn, name):
@@ -267,8 +189,6 @@ def _two_d(fn, name):
     return f2
 
 
-fft2, ifft2 = _two_d(fftn, "fft2"), _two_d(ifftn, "ifft2")
-rfft2, irfft2 = _two_d(rfftn, "rfft2"), _two_d(irfftn, "irfft2")
 hfft2, ihfft2 = _two_d(hfftn, "hfft2"), _two_d(ihfftn, "ihfft2")
 
 
@@ -431,47 +351,58 @@ dctn, idctn, dstn, idstn = map(_make_r2r, ("dctn", "idctn", "dstn", "idstn"))
 
 
 # ---------------------------------------------------------------------------
-# helpers
+# Hankel transforms
 # ---------------------------------------------------------------------------
 
 
-def fftfreq(n, d=1.0) -> mx.array:
-    return result_to_mlx(np.fft.fftfreq(n, d))
+@functools.lru_cache(maxsize=32)
+def _fht_coeffs(n, dln, mu, offset, bias, inverse):
+    """Hankel kernel in float64: scipy's fhtcoeff, conjugate-inverted if inverse."""
+    xp, xm = (mu + 1 + bias) / 2, (mu + 1 - bias) / 2
+    y = np.linspace(0, np.pi * (n // 2) / (n * dln), n // 2 + 1)
+    v, u = loggamma(xm + 1j * y), loggamma(xp + 1j * y)
+    u = np.exp(u.real - v.real + math.log(2) * bias
+               + 1j * (u.imag + v.imag + 2 * y * (math.log(2) - offset)))
+    if n % 2 == 0:
+        u[-1] = u[-1].real
+    if not np.isfinite(u[0]):
+        u[0] = 2**bias * poch(xm, xp - xm)
+    if np.isinf(u[0]) and not inverse:
+        warnings.warn("singular transform; consider changing the bias", stacklevel=4)
+        u[0] = 0
+    elif u[0] == 0 and inverse:
+        warnings.warn("singular inverse transform; consider changing the bias", stacklevel=4)
+        u[0] = np.inf
+    return 1 / np.conj(u) if inverse else u
 
 
-def rfftfreq(n, d=1.0) -> mx.array:
-    return result_to_mlx(np.fft.rfftfreq(n, d))
-
-
-def _shift(x, axes, sign):
-    a = x if isinstance(x, mx.array) else to_mlx(x)
-    axes = range(a.ndim) if axes is None else ([axes] if np.isscalar(axes) else axes)
-    for ax in axes:
-        n = a.shape[ax]
-        k = (n // 2 if sign > 0 else n - n // 2) % n if n else 0
-        if k:
-            parts = [_slice_axis(a, ax, n - k, None), _slice_axis(a, ax, n - k)]
-            a = mx.concatenate(parts, axis=ax)
-    return a
-
-
-def fftshift(x, axes=None) -> mx.array:
-    return _shift(x, axes, 1)
-
-
-def ifftshift(x, axes=None) -> mx.array:
-    return _shift(x, axes, -1)
-
-
-def _fht(name, x, *args, **kwargs):
-    if use_mlx(input_size(x)):
-        capability_fallback(f"fft.{name}", "the fast Hankel transform")
-    return _host(name, x, *args, **kwargs)
+def _fht(name, x, dln, mu, offset, bias):
+    if not use_mlx(input_size(x)):
+        return _host(name, np.asarray(signal_np(x), np.float64), dln, mu, offset=offset, bias=bias)
+    a = _real_input(x, name)
+    n = a.shape[-1]
+    ramp = np.exp(-bias * (np.arange(n) - (n - 1) / 2) * dln)
+    if not ramp.max() < 1e12 * ramp.min():
+        capability_fallback(f"fft.{name}", "a bias ramp beyond float32 precision")
+        return _host(name, np.asarray(signal_np(x), np.float64), dln, mu, offset=offset, bias=bias)
+    inverse = name == "ifht"
+    pre = np.exp(bias * offset) / ramp if inverse else ramp
+    post = 1 / ramp if inverse else ramp * np.exp(-bias * offset)
+    u = result_to_mlx(_fht_coeffs(n, dln, mu, offset, bias, inverse))
+    spec = _core.rfft(a * result_to_mlx(pre)) * u
+    out = _core.irfft(_hermitian(spec, n, -1), n=n)[..., ::-1]
+    return out * result_to_mlx(post)
 
 
 def fht(a, dln, mu, offset=0.0, bias=0.0):
-    return _fht("fht", a, dln, mu, offset=offset, bias=bias)
+    """Fast Hankel transform along the last axis.
+
+    float32 accuracy is relative to the largest output, so values many orders
+    of magnitude below the peak lose their digits; use scipy.fft.fht for those.
+    """
+    return _fht("fht", a, dln, mu, offset, bias)
 
 
 def ifht(A, dln, mu, offset=0.0, bias=0.0):
-    return _fht("ifht", A, dln, mu, offset=offset, bias=bias)
+    """Inverse fast Hankel transform along the last axis (see :func:`fht`)."""
+    return _fht("ifht", A, dln, mu, offset, bias)

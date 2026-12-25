@@ -6,7 +6,7 @@ or MLX arrays; outputs are MLX arrays in unified memory, so ``np.array(result)``
 is cheap and feeding an MLX model requires zero copies.
 """
 
-from . import _host, fft, windows
+from . import _host, fft, splines, systems, waveforms, windows
 from ._config import (
     Config,
     DowncastWarning,
@@ -42,9 +42,19 @@ from .extras import (
     zoom_fft,
 )
 from .filtering import filtfilt, firwin, firwin2, hilbert, lfilter, sosfilt, sosfiltfilt
-from .peaks import find_peaks, peak_prominences, peak_widths
+from .peaks import (
+    argrelextrema,
+    argrelmax,
+    argrelmin,
+    find_peaks,
+    peak_prominences,
+    peak_widths,
+)
 from .resampling import decimate, resample, resample_poly, upfirdn
 from .spectral import coherence, csd, istft, periodogram, spectrogram, stft, welch
+from .splines import *  # noqa: F403
+from .systems import *  # noqa: F403
+from .waveforms import *  # noqa: F403
 from .windows import get_window
 
 __version__ = "0.1.1"
@@ -76,6 +86,9 @@ __all__ = [
     "Config",
     "DowncastWarning",
     "FallbackWarning",
+    "argrelextrema",
+    "argrelmax",
+    "argrelmin",
     "coherence",
     "convolve",
     "config_context",
@@ -108,4 +121,4 @@ __all__ = [
     "upfirdn",
     "welch",
 ]
-__all__ += _host.__all__
+__all__ += _host.__all__ + splines.__all__ + systems.__all__ + waveforms.__all__

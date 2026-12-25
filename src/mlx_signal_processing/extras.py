@@ -16,7 +16,7 @@ import mlx.core as mx
 import numpy as np
 
 from . import _fft_core as _sfft
-from ._array import check_strict, input_size, result_to_mlx, signal_np, to_mlx, to_numpy
+from ._array import check_strict, input_size, matmul, result_to_mlx, signal_np, to_mlx, to_numpy
 from ._config import use_mlx
 from ._fft import next_fast_len
 from .convolution import _inputs_swap_needed, correlate, fftconvolve, oaconvolve
@@ -335,8 +335,8 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1, mode
         rows = [np.polyder(np.poly1d(fit[:, j]), deriv)(t) if deriv else np.polyval(fit[:, j], t)
                 for j in range(w)]
         m = np.stack(rows, axis=1) / scale**deriv
-        head = a[..., :w] @ mx.array(m[:half].T.astype(np.float32))
-        tail = a[..., n - w :] @ mx.array(m[w - half :].T.astype(np.float32))
+        head = matmul(a[..., :w], mx.array(m[:half].T.astype(np.float32)))
+        tail = matmul(a[..., n - w :], mx.array(m[w - half :].T.astype(np.float32)))
         if n - half > half:
             y = mx.concatenate([head, y[..., half : n - half], tail], axis=-1)
         else:  # window spans the signal; scipy lets the right edge win
@@ -475,14 +475,41 @@ def _split12(v, count):
     return parts
 
 
-def _cycles(f_parts, x_parts):
-    """frac(f * x) as float32, from exact partial products."""
-    total, count = 0.0, len(x_parts)
+def _phase_kernel(fp, xp, cols, harmonics):
+    """cos/sin sums over samples of 2*pi*frac(f * x), for one chunk of f."""
+    total, count = 0.0, len(xp)
     for i, j in itertools.product(range(count), repeat=2):
         if i + j < count:  # later products are below float32 resolution
-            p = f_parts[i][:, None] * x_parts[j][None, :]
+            p = fp[i][:, None] * xp[j][None, :]
             total = total + (p - mx.round(p))
-    return total - mx.round(total)
+    th = 2 * np.pi * (total - mx.round(total))
+    c, s = mx.cos(th), mx.sin(th)
+    out = [matmul(c, cols), matmul(s, cols)]
+    if harmonics:
+        out += [matmul(c * c - s * s, cols), matmul(c * s, cols)]
+    return mx.stack(out)
+
+
+_phase_kernel_fused = mx.compile(_phase_kernel)
+
+
+def _phase_sums(x, fcyc, cols, harmonics):
+    """Exact-phase sums, float64 array (2 or 4, freqs, columns).
+
+    Rows: sum(cos*col), sum(sin*col), sum(cos2*col), sum(sin*cos*col).
+    """
+    cycles = max(1.0, float(np.abs(x).max() * np.abs(fcyc).max()))
+    count = min(5, math.ceil((math.log2(cycles) + 26) / 12))
+    cols = mx.array(cols)
+    xp = [mx.array(p.astype(np.float32)) for p in _split12(x, count)]
+    fp = [mx.array(p.astype(np.float32)) for p in _split12(fcyc, count)]
+    step = max(1, (1 << 24) // x.size)
+    out = []
+    for i in range(0, fcyc.size, step):
+        part = _phase_kernel_fused([p[i : i + step] for p in fp], xp, cols, harmonics)
+        mx.eval(part)
+        out.append(np.array(part).astype(np.float64))
+    return np.concatenate(out, axis=1)
 
 
 def _lomb_sums_host(x, y, w, freqs):
@@ -499,24 +526,9 @@ def _lomb_sums_gpu(x, y, w, freqs):
     if freqs.size == 0:
         return np.empty((6, 0))
     yscale = float(np.abs(y).max()) or 1.0
-    cols = mx.array(np.stack([w * x.size, w * y * x.size / yscale], 1).astype(np.float32))
-    fcyc = freqs / (2 * np.pi)
-    cycles = max(1.0, float(np.abs(x).max() * np.abs(fcyc).max()))
-    count = min(5, math.ceil((math.log2(cycles) + 26) / 12))
-    xp = [mx.array(p.astype(np.float32)) for p in _split12(x, count)]
-    fp = [mx.array(p.astype(np.float32)) for p in _split12(fcyc, count)]
-    step = max(1, (1 << 24) // x.size)
-    out = []
-    for i in range(0, freqs.size, step):
-        th = 2 * np.pi * _cycles([p[i : i + step] for p in fp], xp)
-        c, s = mx.cos(th), mx.sin(th)
-        part = mx.concatenate([c @ cols, s @ cols, (c * c - s * s) @ cols[:, :1],
-                               (c * s) @ cols[:, :1]], axis=1)
-        mx.eval(part)
-        out.append(np.array(part).astype(np.float64))
-    sums = np.concatenate(out).T / x.size
-    sums[[1, 3]] *= yscale
-    return sums
+    cols = np.stack([w * x.size, w * y * x.size / yscale], 1).astype(np.float32)
+    c, s, c2, cs = _phase_sums(x, freqs / (2 * np.pi), cols, True) / x.size
+    return np.stack([c[:, 0], c[:, 1] * yscale, s[:, 0], s[:, 1] * yscale, c2[:, 0], cs[:, 0]])
 
 
 def lombscargle(x, y, freqs, precenter=False, normalize=False, *, weights=None,

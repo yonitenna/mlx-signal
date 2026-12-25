@@ -104,7 +104,7 @@ def _fft_4step_last(a: mx.array) -> mx.array:
     """
     n = a.shape[-1]
     if not metal_fft_broken(n):
-        return mx.fft.fft(a, axis=-1)
+        return mx.fft.fft(mx.contiguous(a), axis=-1)
     if a.size and _fourstep_metal.eligible(n):
         # fused three-pass kernel pipeline: ~2x at 2^23, ~5x at 2^26, and
         # more accurate than this composed chain (see _fourstep_metal)
@@ -114,8 +114,9 @@ def _fft_4step_last(a: mx.array) -> mx.array:
     n1, n2 = split
     batch = a.shape[:-1]
     A = a.reshape(batch + (n2, n1))
-    B = mx.fft.fft(mx.swapaxes(A, -2, -1), axis=-1)  # (..., n1, n2)
-    C = mx.fft.fft(mx.swapaxes(B * _twiddle(n1, n2), -2, -1), axis=-1)  # (..., n2, n1)
+    B = mx.fft.fft(mx.contiguous(mx.swapaxes(A, -2, -1)), axis=-1)  # (..., n1, n2)
+    B = mx.contiguous(mx.swapaxes(B * _twiddle(n1, n2), -2, -1))
+    C = mx.fft.fft(B, axis=-1)  # (..., n2, n1)
     return mx.swapaxes(C, -2, -1).reshape(batch + (n,))
 
 
@@ -135,7 +136,7 @@ def _ifft_4step_last(a: mx.array) -> mx.array:
     """
     n = a.shape[-1]
     if not metal_fft_broken(n):
-        return mx.fft.ifft(a, axis=-1)
+        return mx.fft.ifft(mx.contiguous(a), axis=-1)
     if a.size and _fourstep_metal.eligible(n):
         return _fourstep_metal.fft3_last(a, inverse=True)
     split = _choose_split(n)
@@ -143,9 +144,10 @@ def _ifft_4step_last(a: mx.array) -> mx.array:
     n1, n2 = split
     batch = a.shape[:-1]
     A = a.reshape(batch + (n2, n1))
-    B = mx.fft.ifft(mx.swapaxes(A, -2, -1), axis=-1)  # (..., n1, n2)
+    B = mx.fft.ifft(mx.contiguous(mx.swapaxes(A, -2, -1)), axis=-1)  # (..., n1, n2)
     C = mx.fft.ifft(
-        mx.swapaxes(_conj_twiddle_mul_fused(B, _twiddle(n1, n2)), -2, -1), axis=-1
+        mx.contiguous(mx.swapaxes(_conj_twiddle_mul_fused(B, _twiddle(n1, n2)), -2, -1)),
+        axis=-1,
     )
     return mx.swapaxes(C, -2, -1).reshape(batch + (n,))
 

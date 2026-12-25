@@ -9,6 +9,9 @@ distinct failure modes for large 1-D transform lengths:
 - every other length above 2^20 runs but returns silently incorrect values
   (relative error ~1.0 versus a float64 reference).
 
+Separately, arrays that are not contiguous along the transform axis can return
+wrong values at any length; see ``_last_axis``.
+
 Lengths at or below 2^19, and exactly 2^20, are verified accurate (~1e-6
 relative, forward and inverse). These wrappers therefore trust the GPU only in
 that verified region and route every other length through the MLX CPU stream:
@@ -52,6 +55,21 @@ def _one_point(a: mx.array, axis: int) -> mx.array:
     return mx.zeros(shape, dtype=a.dtype)
 
 
+def _last_axis(fn, a, n, length, axis):
+    """Run a 1-D transform on contiguous data along the last axis.
+
+    MLX 0.33's Metal FFT reads other layouts through a strided path that
+    returns wrong values, without an error, at scattered lengths (866, 915,
+    1016, 1154, 1270, ...) once there are two or more signals.
+    """
+    if not mx.metal.is_available():
+        return fn(a, n=n, axis=axis)
+    if axis % a.ndim == a.ndim - 1:
+        return fn(mx.contiguous(a), n=n, axis=-1, **_kw(length))
+    out = fn(mx.contiguous(mx.moveaxis(a, axis, -1)), n=n, axis=-1, **_kw(length))
+    return mx.moveaxis(out, -1, axis)
+
+
 def rfft(a, n=None, axis=-1):
     length = int(a.shape[axis] if n is None else n)
     if length == 1:  # MLX's Metal length-1 batched rfft returns garbage
@@ -62,7 +80,7 @@ def rfft(a, n=None, axis=-1):
         out = _fourstep.rfft_large(a, length, axis)
         if out is not None:
             return out
-    return mx.fft.rfft(a, n=n, axis=axis, **_kw(length))
+    return _last_axis(mx.fft.rfft, a, n, length, axis)
 
 
 def irfft(a, n=None, axis=-1):
@@ -75,7 +93,7 @@ def irfft(a, n=None, axis=-1):
         out = _fourstep.irfft_large(a, length, axis)
         if out is not None:
             return out
-    return mx.fft.irfft(a, n=n, axis=axis, **_kw(length))
+    return _last_axis(mx.fft.irfft, a, n, length, axis)
 
 
 def fft(a, n=None, axis=-1):
@@ -88,7 +106,7 @@ def fft(a, n=None, axis=-1):
         out = _fourstep.fft_large(a, length, axis)
         if out is not None:
             return out
-    return mx.fft.fft(a, n=n, axis=axis, **_kw(length))
+    return _last_axis(mx.fft.fft, a, n, length, axis)
 
 
 def ifft(a, n=None, axis=-1):
@@ -101,36 +119,42 @@ def ifft(a, n=None, axis=-1):
         out = _fourstep.ifft_large(a, length, axis)
         if out is not None:
             return out
-    return mx.fft.ifft(a, n=n, axis=axis, **_kw(length))
+    return _last_axis(mx.fft.ifft, a, n, length, axis)
 
 
-def _any_broken(a, s, axes) -> bool:
-    lens = s if s is not None else [a.shape[ax] for ax in (axes or range(a.ndim))]
-    # length-1 axes also route to the CPU stream: the Metal n-d path returns
-    # garbage for a length-1 real transform axis (same bug class as the 1-D
-    # wrappers' guards)
-    return any(metal_fft_broken(int(x)) or int(x) == 1 for x in lens)
+def _axes(a, s, axes):
+    """(axis, length) pairs with numpy's defaults for ``s`` and ``axes``."""
+    if axes is None:
+        axes = range(a.ndim) if s is None else range(a.ndim - len(s), a.ndim)
+    axes = list(axes)
+    return list(zip(axes, [a.shape[ax] for ax in axes] if s is None else s, strict=True))
 
 
+# N-d transforms run one axis at a time, so every length gets the 1-D guards.
 def rfftn(a, s=None, axes=None):
-    if _any_broken(a, s, axes):
-        return mx.fft.rfftn(a, s=s, axes=axes, stream=mx.cpu)
-    return mx.fft.rfftn(a, s=s, axes=axes)
+    *rest, (axis, n) = _axes(a, s, axes)
+    a = rfft(a, n, axis)
+    for axis, n in reversed(rest):
+        a = fft(a, n, axis)
+    return a
 
 
 def irfftn(a, s=None, axes=None):
-    if _any_broken(a, s, axes):
-        return mx.fft.irfftn(a, s=s, axes=axes, stream=mx.cpu)
-    return mx.fft.irfftn(a, s=s, axes=axes)
+    pairs = _axes(a, s, axes)
+    if s is None:
+        pairs[-1] = (pairs[-1][0], 2 * (pairs[-1][1] - 1))
+    for axis, n in pairs[:-1]:
+        a = ifft(a, n, axis)
+    return irfft(a, pairs[-1][1], pairs[-1][0])
 
 
 def fftn(a, s=None, axes=None):
-    if _any_broken(a, s, axes):
-        return mx.fft.fftn(a, s=s, axes=axes, stream=mx.cpu)
-    return mx.fft.fftn(a, s=s, axes=axes)
+    for axis, n in reversed(_axes(a, s, axes)):
+        a = fft(a, n, axis)
+    return a
 
 
 def ifftn(a, s=None, axes=None):
-    if _any_broken(a, s, axes):
-        return mx.fft.ifftn(a, s=s, axes=axes, stream=mx.cpu)
-    return mx.fft.ifftn(a, s=s, axes=axes)
+    for axis, n in reversed(_axes(a, s, axes)):
+        a = ifft(a, n, axis)
+    return a

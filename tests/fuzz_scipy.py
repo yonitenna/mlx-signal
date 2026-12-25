@@ -17,9 +17,11 @@ import warnings
 import mlx.core as mx
 import numpy as np
 import scipy.fft
+import scipy.linalg
 import scipy.signal as sps
 
 import mlx_signal_processing as sig
+from mlx_signal_processing import _fft_core
 
 CASES = {}
 
@@ -365,21 +367,20 @@ def _fft_kwargs(d, x, ax):
 
 
 @case
-def fft_1d(d):
-    name = d.pick("fft", "ifft", "rfft", "irfft", "hfft", "ihfft")
-    x, ax = d.signal(1, cplx=False if name in ("rfft", "ihfft") else None)
-    return "fft." + name, (x,), _fft_kwargs(d, x, ax)
+def fft_core(d):  # private: what the library itself uses in place of mx.fft
+    name = d.pick("fft", "ifft", "rfft", "irfft")
+    x, ax = d.signal(1, cplx=False if name == "rfft" else None)
+    if name == "irfft":  # a valid one-sided spectrum
+        x = scipy.fft.rfft(x.real, axis=ax).astype(np.complex64)
+        return "core.irfft", (x,), dict(axis=ax, n=max(1, 2 * x.shape[ax] - d.int(1, 2)))
+    return "core." + name, (x,), dict(axis=ax, n=d.pick(None, d.length()))
 
 
 @case
-def fft_nd(d):
-    name = d.pick("fftn", "ifftn", "rfftn", "irfftn", "hfftn", "ihfftn", "fft2", "ifft2",
-                  "rfft2", "irfft2", "hfft2", "ihfft2", "fftshift", "ifftshift")
+def hfftn(d):
+    name = d.pick("hfftn", "ihfftn", "hfft2", "ihfft2")
     nd = d.int(1 if name[-1] == "n" else 2, 3)
-    x = d.arr([d.length(1, 30) for _ in range(nd)],
-              False if name.startswith(("rf", "ihf")) else None)
-    if "shift" in name:
-        return "fft." + name, (x,), dict(axes=d.pick(None, 0, [-1]))
+    x = d.arr([d.length(1, 30) for _ in range(nd)], False if name[0] == "i" else None)
     k = d.int(1, nd)
     axes = [int(a) - d.pick(0, nd) for a in d.r.permutation(nd)[:k]]
     return "fft." + name, (x,), dict(
@@ -399,13 +400,127 @@ def dct(d):
             kw | dict(norm=d.pick(None, "ortho", "forward")))
 
 
+@case
+def splines(d):
+    name = d.pick("cspline1d", "qspline1d", "cspline2d", "qspline2d", "spline_filter")
+    nd = 1 if name.endswith("1d") else 2
+    x = d.arr([d.int(30, 3000 if nd == 1 else 90) for _ in range(nd)], False)
+    kw = {}
+    if name[0] == "c" and d.int(0, 1):
+        kw["lamb"] = d.r.uniform(0.02, 3)
+    if name == "spline_filter":
+        kw["lmbda"] = d.r.uniform(0.02, 3)
+    if name in ("cspline2d", "qspline2d"):
+        kw["precision"] = 1e-9
+    return name, (x,), kw
+
+
+@case
+def spline_eval(d):
+    n = d.int(2, 500)
+    dx, x0 = d.pick(1.0, 0.1), d.pick(0, 1e5)
+    x = x0 + dx * d.r.uniform(-1.5 * n, 2.5 * n, d.length())
+    if d.int(0, 1):
+        x = x0 + dx * np.round((x - x0) / dx * 2) / 2  # knots and midpoints
+    return d.pick("cspline1d_eval", "qspline1d_eval"), (d.arr(n, False), x), dict(dx=dx, x0=x0)
+
+
+@case
+def symiir(d):
+    x = d.arr([d.int(1, 4), d.int(700, 2000)], False)
+    x = x[0] if d.int(0, 1) else x
+    if d.int(0, 1):
+        return "symiirorder1", (x, d.r.uniform(0.1, 2), d.r.uniform(-0.9, 0.9)), dict(
+            precision=1e-9)
+    return "symiirorder2", (x, d.r.uniform(0.05, 0.85), d.r.uniform(0.1, 3)), dict(precision=1e-30)
+
+
+@case
+def deconvolve(d):
+    n = d.length(1, 3000)
+    if d.int(0, 1):
+        den = np.poly(d.r.uniform(-0.9, 0.9, d.int(0, 6))) * d.pick(1, 2.5)
+    else:  # long minimum-phase-like divisor
+        den = np.r_[1, 0.8 * d.r.dirichlet(np.ones(d.int(1, 200)))]
+    return "deconvolve", (d.arr(n), np.asarray(den)), {}
+
+
+@case
+def lti(d):
+    ni, no, ns = d.int(1, 2), d.int(1, 2), d.int(1, 4)
+    n = d.length(3, 2000)
+    A = d.r.standard_normal((ns, ns))
+    B, C = d.r.standard_normal((ns, ni)), d.r.standard_normal((no, ns))
+    D = d.r.standard_normal((no, ni))
+    u = d.r.standard_normal((n, ni))
+    x0 = d.r.standard_normal(ns)
+    rho = np.abs(np.linalg.eigvals(A)).max()
+    if d.int(0, 1):
+        A = A * d.r.uniform(0.2, 0.97) / rho
+        return "dlsim", ((A, B, C, D, 0.5), u), dict(x0=d.pick(None, x0))
+    A = A - (rho + d.r.uniform(0.2, 2)) * np.eye(ns)
+    t = np.arange(n) * d.pick(0.05, 0.2)
+    return "lsim", ((A, B, C, D), u, t), dict(X0=d.pick(None, x0), interp=d.pick(True, False))
+
+
+@case
+def vectorstrength(d):
+    ev = d.r.uniform(0, d.pick(10, 1e5), d.length())
+    return "vectorstrength", (ev, d.pick(0.37, d.r.uniform(0.1, 3, d.int(1, 60)))), {}
+
+
+@case
+def argrel(d):
+    x, ax = d.signal(1, cplx=False)
+    if d.int(0, 1):
+        x = np.round(x * 2) / 2
+    kw = dict(axis=ax, order=d.pick(1, 2, d.int(1, 40)), mode=d.pick("clip", "wrap"))
+    if d.int(0, 1):
+        return d.pick("argrelmax", "argrelmin"), (x,), kw
+    if d.int(0, 3) == 0:
+        x.flat[d.int(0, x.size - 1)] = np.nan
+    return "argrelextrema", (x, d.pick(np.greater, np.less_equal, np.greater_equal)), kw
+
+
+@case
+def waveforms(d):
+    n = d.length(2, 3000)
+    t = d.pick(0, 1e3, -50) + np.arange(n) / d.pick(1000.0, 48000.0)
+    name = d.pick("chirp", "chirp", "sweep_poly", "sawtooth", "square", "gausspulse")
+    if name == "chirp":
+        kw = dict(f0=d.r.uniform(1, 500), t1=d.r.uniform(1, 100), f1=d.r.uniform(1, 500),
+                  phi=d.pick(0, 30), method=d.pick("linear", "quadratic", "log", "hyp"))
+        kw["vertex_zero"] = d.pick(True, False)
+        return name, (np.abs(t) % 60,), kw
+    if name == "sweep_poly":
+        return name, (t % 60, [d.r.uniform(-1, 1), 3.0, 20.0]), dict(phi=d.pick(0, 45))
+    if name == "gausspulse":
+        return name, (t - t.mean(),), dict(fc=d.r.uniform(1, 200), retquad=d.pick(True, False),
+                                           retenv=d.pick(True, False))
+    w = d.pick(0.0, 0.3, 0.5, 1.0) if name == "sawtooth" else d.pick(0.3, 0.5)
+    th = 2 * np.pi * d.r.uniform(1, 50) * t
+    # keep away from the jumps, where one rounding error flips the sample
+    c = (th / (2 * np.pi)) % 1
+    th = th[np.minimum(np.abs(c - w), np.minimum(c, 1 - c)) > 1e-3]
+    return name, (th, w), {}
+
+
+@case
+def hankel(d):
+    x = d.arr([d.int(1, 3), d.length(2, 500)], False)
+    return d.pick("fft.fht", "fft.ifht"), (x,), dict(
+        dln=d.r.uniform(0.01, 0.1), mu=d.pick(0.0, 0.5, 2.0), offset=d.pick(0.0, 0.3),
+        bias=d.pick(0.0, 0.1, -0.2))
+
+
 #: relative tolerance on the peak-scaled error
 TOL = {"spectrogram": 3e-4, "coherence": 2e-3, "filtfilt": 1e-3, "sosfiltfilt": 1e-3,
-       "decimate": 1e-3, "savgol_filter": 1e-3, "lombscargle": 2e-3, "wiener": 1e-3}
+       "decimate": 1e-3, "savgol_filter": 1e-3, "lombscargle": 2e-3, "wiener": 1e-3, "lsim": 1e-3,
+       "dlsim": 1e-3, "symiirorder1": 1e-3, "symiirorder2": 1e-3, "fft.ifht": 1e-3}
 
 
 def _flat(out):
-    if isinstance(out, tuple | list):
+    if isinstance(out, tuple | list) and len(out):
         return [z for o in out for z in _flat(o)]
     if isinstance(out, dict):
         return [z for k in sorted(out) for z in _flat(out[k])]
@@ -421,8 +536,33 @@ def _call(fn, args, kw):
         return None, e
 
 
+def _smooth(x, lamb):
+    """Solve the smoothing-spline system along the last axis (half-sample mirror)."""
+    n = x.shape[-1]
+    b = [lamb, 1 / 6 - 4 * lamb, 2 / 3 + 6 * lamb, 1 / 6 - 4 * lamb, lamb]
+    ab = np.repeat(np.array(b)[:, None], n, axis=1)
+    ab[2, [0, -1]] += b[1]
+    ab[1, 1] += lamb
+    ab[3, 0] += lamb
+    ab[3, -2] += lamb
+    ab[1, -1] += lamb
+    return scipy.linalg.solve_banded((2, 2), ab, x.reshape(-1, n).T).T.reshape(x.shape)
+
+
 def _correct(fname, fn):
-    """Work around two scipy 1.18 bugs, so the reference is the right answer."""
+    """Work around scipy 1.18 bugs, so the reference is the right answer."""
+    if fname in ("cspline1d", "cspline2d"):  # wrong start; diverges for lamb < 1/24
+        def spline(x, lamb=0.0, *a, **kw):
+            if not lamb:
+                return fn(x, lamb, *a, **kw)
+            for ax in range(x.ndim):
+                x = np.moveaxis(_smooth(np.moveaxis(x, ax, -1), lamb), -1, ax)
+            return x
+        return spline
+    if fname == "spline_filter":
+        third = np.array([1.0, 4.0, 1.0]) / 6
+        return lambda x, lmbda: sps.sepfir2d(
+            _correct("cspline2d", None)(x, lmbda), third, third)
     if fname == "order_filter":  # gaps in a 1-D domain are ignored
         return lambda a, d, r: (fn(a[:, None], d[:, None], r)[:, 0] if a.ndim == 1
                                 else fn(a, d, r))
@@ -444,7 +584,11 @@ def run_one(name, seed):
     show = {k: v.shape if isinstance(v, np.ndarray) else v for k, v in kw.items()}
     dts = "/".join(a.dtype.name for a in args if isinstance(a, np.ndarray))
     head = f"{name} seed={seed}: {fname}{shapes} {dts} {show}"
-    if fname.startswith("fft."):
+    if fname.startswith("core."):
+        theirs = getattr(scipy.fft, fname[5:])
+        core = getattr(_fft_core, fname[5:])
+        ours = lambda x, **k: core(mx.array(x), **k)  # noqa: E731
+    elif fname.startswith("fft."):
         theirs, ours = getattr(scipy.fft, fname[4:]), getattr(sig.fft, fname[4:])
     else:
         theirs, ours = getattr(sps, fname), getattr(sig, fname)

@@ -128,3 +128,18 @@ def input_size(x) -> int:
     if isinstance(x, mx.array):
         return x.size
     return int(np.size(x))
+
+
+def matmul(a, b):
+    """``a @ b`` for a float32 matrix ``b`` at full precision.
+
+    On GPUs with neural accelerators (M5 and later) MLX multiplies float32
+    matrices in TF32, which keeps only 10 mantissa bits (errors near 1e-3).
+    Matrix-vector and complex products do not take that path.
+    """
+    if not mx.metal.is_available():
+        return a @ b
+    if b.shape[-1] <= 4:
+        return mx.stack([a @ b[:, j] for j in range(b.shape[-1])], axis=-1)
+    out = a.astype(mx.complex64) @ b.astype(mx.complex64)
+    return out if a.dtype == mx.complex64 else mx.real(out)

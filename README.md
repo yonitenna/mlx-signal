@@ -171,22 +171,41 @@ zero-copy framing and compiled MLX operations.
 
 ### What this fork adds
 
-Every public name in `cupyx.scipy.signal` now exists, plus `cupyx.scipy.fft`
-as `mlx_signal_processing.fft` (except `get_fft_plan`, which is CUDA-specific).
+Every public name in `cupyx.scipy.signal` now exists. The `fft` module holds the
+parts of `cupyx.scipy.fft` that MLX lacks. This library completes MLX rather
+than wrapping it, so for `fft`, `rfft`, `hfft`, `fftshift` and similar, use
+`mlx.core.fft`, and for the Bartlett, Blackman, Hamming and Hann windows use
+`mlx.core` (or `get_window`, which also makes their periodic forms).
 
 | runs on | functions |
 |---|---|
-| GPU | `convolve2d` `correlate2d` `sepfir2d` `detrend` `medfilt` `medfilt2d` `order_filter` `savgol_filter` `wiener` `hilbert2` `czt` `zoom_fft` `CZT` `ZoomFFT` `lombscargle` `cwt` |
-| GPU, in `fft` | `fft` `rfft` `hfft`, their inverses, 2-D and n-D forms; `dct` `dst` types 1-4 with inverses and n-D forms |
-| CPU, float64 NumPy result | filter design and conversion (`butter`, `iirfilter`, `zpk2sos`, ...), frequency responses, LTI systems, `savgol_coeffs`, `lfilter_zi`, `residue`, ... |
-| CPU, MLX result | waveforms (`chirp`, `square`, ...), all `windows`, wavelets |
-| CPU only for now, with a `FallbackWarning` | `deconvolve`, `cspline*`, `qspline*`, `spline_filter`, `symiirorder1/2`, `fft.fht`, `fft.ifht` |
+| GPU, 2-D and filtering | `convolve2d` `correlate2d` `sepfir2d` `medfilt` `medfilt2d` `order_filter` `savgol_filter` `wiener` `detrend` `hilbert2` `deconvolve` `symiirorder1` `symiirorder2` |
+| GPU, spectral | `czt` `zoom_fft` `CZT` `ZoomFFT` `lombscargle` `vectorstrength` `cwt` |
+| GPU, splines | `cspline1d` `qspline1d` `cspline2d` `qspline2d` `spline_filter` `cspline1d_eval` `qspline1d_eval` |
+| GPU, waveforms and simulation | `chirp` (linear, quadratic) `sweep_poly` `sawtooth` `square` `gausspulse` `unit_impulse` `lsim` `dlsim` `argrelmax` `argrelmin` `argrelextrema` |
+| GPU, in `fft` | `dct` `dst` types 1-4 with inverses and n-D forms; `hfft2` `hfftn` `ihfft2` `ihfftn`; `fht` `ifht` |
+| CPU, float64 NumPy result | filter design and conversion (`butter`, `iirfilter`, `zpk2sos`, ...), frequency responses, LTI conversions and responses, `savgol_coeffs`, `lfilter_zi`, `residue`, ... |
+| CPU, MLX result | `windows`, wavelets |
+
+These cases of GPU functions run on the CPU, with a `FallbackWarning`:
+logarithmic and hyperbolic `chirp`; `deconvolve`, `lsim` and `dlsim` when the
+system's response does not die out; spline filters on signals shorter than the
+filter's memory; `fht` with an extreme `bias`.
 
 Design functions stay in float64 on purpose: float32 coefficients can make a
 stable filter unstable, and the arrays are tiny.
 
-`order_filter` with gaps in a 1-D domain, and `dct`/`dst` with complex input and
-an explicit `orthogonalize`, differ from SciPy 1.18, which gets both wrong.
+Three results differ from SciPy 1.18, which gets them wrong: `order_filter` with
+gaps in a 1-D domain, `dct`/`dst` with complex input and an explicit
+`orthogonalize`, and `cspline1d` with smoothing, whose first few outputs are off
+in SciPy (and which diverges in SciPy for `lamb` below 1/24).
+
+Two MLX 0.33 problems are worked around inside this library, but still affect
+code that calls MLX directly. `mx.fft` on a GPU can return wrong values, without
+an error, when the transform is not along the last axis (seen at lengths 866,
+915, 1016, 1154, 1270, ...): use `mx.contiguous(mx.moveaxis(x, axis, -1))` first.
+And on M5 GPUs a float32 matrix product keeps only about 3 digits unless
+`MLX_ENABLE_TF32=0` is set.
 
 `tests/fuzz_scipy.py` compares every GPU function with SciPy on random shapes,
 axes, dtypes and options, and prints a reproducer for each disagreement:
