@@ -665,16 +665,16 @@ def test_decimate_iir_matches_scipy(rng):
     assert_type_and_dtype(out)
 
 
-def test_decimate_dlti_falls_back(rng):
-    x = rng.standard_normal(1000).astype(np.float32)
-    system = sps.dlti(*sps.cheby1(6, 0.05, 0.2))
-    with msig.config_context(dispatch="auto", gpu_min_size=1, warn_on_fallback=True):
-        with pytest.warns(msig.FallbackWarning):
-            out = msig.decimate(x, 4, ftype=system)
-    assert_close(out, sps.decimate(x, 4, ftype=system), rtol=1e-3, atol_frac=1e-4)
-    if HAS_GPU:
-        with pytest.raises(NotImplementedError):
-            msig.decimate(x, 4, ftype=system)
+def test_decimate_dlti(rng):
+    x = rng.standard_normal(4000).astype(np.float32)
+    iir = sps.dlti(*sps.butter(4, 0.2))
+    fir = sps.dlti(sps.firwin(31, 0.2), [1.0])
+    for system in (iir, fir):
+        for zero_phase in (True, False):
+            ref = sps.decimate(x.astype(float), 4, ftype=system, zero_phase=zero_phase)
+            with msig.config_context(dispatch="mlx" if HAS_GPU else "auto"):
+                out = np.array(msig.decimate(x, 4, ftype=system, zero_phase=zero_phase))
+            np.testing.assert_allclose(out, ref, atol=2e-5 * np.abs(ref).max())
 
 
 @pytest.mark.parametrize("n,up,down,n_taps", [(2000, 3, 2, 6000), (1500, 2, 5, 4097)])
